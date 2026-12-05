@@ -62,6 +62,17 @@ export class MfaError extends ApiError {
   }
 }
 
+// The response body for a second-factor refusal, the same on every API route: the message, the machine-readable
+// code, the step-up hint when re-entering a code clears it, and the request id when the route has one.
+export function mfaErrorBody(error: MfaError, requestId?: string) {
+  return {
+    error: error.message,
+    code: error.code,
+    ...(error.stepUp ? { action: STEP_UP_REQUIRED } : {}),
+    ...(requestId ? { requestId } : {}),
+  };
+}
+
 export type AccessDecision =
   | { allowed: true }
   | { allowed: false; status: number; code: MfaCode; message: string; stepUp?: true };

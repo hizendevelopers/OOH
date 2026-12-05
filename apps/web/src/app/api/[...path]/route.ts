@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { currentActor, signInRequired } from "@/server/access";
-import { MfaError, STEP_UP_REQUIRED, purposeForMethod, requireAccess } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody, purposeForMethod, requireAccess } from "@/server/mfa-gate";
 import { createWorker } from "@/server/worker-management";
 import { getDb } from "@/server/db";
 import { ConfigurationError } from "@/server/env";
@@ -71,6 +71,11 @@ async function handle(request: Request) {
       }
       if (route === "overview") return json(await overview(actor));
       if (route === "inventory") return json(await inventory(actor));
+      // Assignment status of up to 200 faces by id, for reconciling a bulk assignment (administrator only).
+      if (route === "faces/status") {
+        const { faceStatus, parseFaceIds } = await import("@/server/face-status");
+        return json(await faceStatus(actor, parseFaceIds(new URL(request.url).searchParams.get("ids"))));
+      }
       if (route === "workers") return json(await workers(actor));
       if (route === "audit") return json(await auditLog(actor));
       if (route === "assignments") {
@@ -233,12 +238,8 @@ async function handle(request: Request) {
         503,
       );
     }
-    if (error instanceof MfaError)
-      return json(
-        // action tells the client it can re-verify with POST /api/security/step-up instead of signing out.
-        { error: error.message, code: error.code, ...(error.stepUp ? { action: STEP_UP_REQUIRED } : {}), requestId },
-        error.status,
-      );
+    // action tells the client it can re-verify with POST /api/security/step-up instead of signing out.
+    if (error instanceof MfaError) return json(mfaErrorBody(error, requestId), error.status);
     if (error instanceof ApiError)
       return json({ error: error.message, requestId }, error.status);
     if (error instanceof z.ZodError)

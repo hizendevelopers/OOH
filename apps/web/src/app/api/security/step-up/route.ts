@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { currentActor } from "@/server/access";
-import { MfaError } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody } from "@/server/mfa-gate";
 import { authenticatorVerifier, stepUp, StepUpError } from "@/server/mfa-step-up";
 import { ApiError } from "@/server/service";
 import { ConfigurationError } from "@/server/env";
@@ -39,7 +39,7 @@ export async function POST(request: Request) {
         error.status,
         error.retryAfterSeconds ? { "Retry-After": String(error.retryAfterSeconds) } : {},
       );
-    if (error instanceof MfaError) return json({ error: error.message, code: error.code, requestId }, error.status);
+    if (error instanceof MfaError) return json(mfaErrorBody(error, requestId), error.status);
     if (error instanceof ApiError) return json({ error: error.message, requestId }, error.status);
     if (error instanceof z.ZodError)
       return json({ error: "Enter the code from your authenticator app", code: "STEP_UP_INVALID_INPUT", requestId }, 422);

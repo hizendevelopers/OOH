@@ -1,4 +1,4 @@
-import { purposeForMethod, requireAccess } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody, purposeForMethod, requireAccess } from "@/server/mfa-gate";
 import { z } from "zod";
 import { currentActor } from "@/server/access";
 import { ApiError } from "@/server/service";
@@ -25,6 +25,7 @@ export async function POST(request: Request) {
     const body = z.object({ assignmentId: z.uuid(), address: z.string().max(400) }).parse(await request.json());
     return json(await recordWorkerAddress(actor, body.assignmentId, body.address), 201);
   } catch (e) {
+    if (e instanceof MfaError) return json(mfaErrorBody(e, requestId), e.status);
     if (e instanceof ApiError) return json({ error: e.message, requestId }, e.status);
     if (e instanceof z.ZodError) return json({ error: "Enter a street or landmark.", requestId }, 422);
     console.error(JSON.stringify({ requestId, category: "address_save_failed" }));

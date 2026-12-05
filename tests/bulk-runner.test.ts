@@ -306,13 +306,39 @@ describe("resumable bulk runner", () => {
     expect(await outcomeFromResponse(r(503, { error: "Service unavailable" }))).toMatchObject({ kind: "unknown" });
   });
 
-  it("counts a resent city move reported as already there as moved, not as kept", () => {
-    expect(
-      moveCityTotals([
-        { moved: 200, kept: [] },
-        { moved: 0, kept: [{ assignmentId: "a", reason: "already_there" }, { assignmentId: "b", reason: "started" }] },
-      ]),
-    ).toEqual({ moved: 201, kept: 1 });
+  it("counts 'already there' as moved only in a batch resent after an unknown outcome, otherwise as kept", () => {
+    const results = [
+      { moved: 200, kept: [{ assignmentId: "x", reason: "already_there" }] },
+      { moved: 0, kept: [{ assignmentId: "a", reason: "already_there" }, { assignmentId: "b", reason: "started" }] },
+    ];
+    // Batch 0 was answered normally: its visit was already with that worker before. Batch 1 was resent.
+    expect(moveCityTotals(results, [false, true])).toEqual({ moved: 201, kept: 2 });
+    // Without reconciliation facts nothing is overstated.
+    expect(moveCityTotals(results)).toEqual({ moved: 200, kept: 3 });
+  });
+
+  it("tells which results come from batches resent after an unknown outcome", async () => {
+    const storage = new MemoryStorage();
+    const server = new FakeAssignServer();
+    server.faults = [undefined as never, "gateway-after-commit"];
+    const op = createBulkOperation(storage, { kind: "assign", userId: "admin-1", params, items: faces(5), batchSize: 2 });
+    // Batch 1 commits but its answer is lost; the reconcile finds it applied, so it has no result of its own.
+    // Batch 2 is answered normally.
+    const summary = await runBulkOperation(op, { storage, send: server.send, reconcile: server.reconcile, onStepUpRequired: async () => true });
+    expect(summary.results.length).toBe(2);
+    expect(summary.resultsReconciled).toEqual([false, false]);
+    // A batch that was lost before reaching the server is reconciled and resent: its result is marked.
+    const storage2 = new MemoryStorage();
+    const server2 = new FakeAssignServer();
+    server2.faults = ["lose-before"];
+    const op2 = createBulkOperation(storage2, { kind: "assign", userId: "admin-1", params, items: faces(3), batchSize: 2 });
+    const summary2 = await runBulkOperation(op2, { storage: storage2, send: server2.send, reconcile: server2.reconcile, onStepUpRequired: async () => true });
+    expect(summary2.resultsReconciled).toEqual([true, false]);
+    // Saved operations from before this field existed still load.
+    const legacy = createBulkOperation(storage2, { kind: "assign", userId: "admin-1", params, items: faces(1), batchSize: 1 });
+    delete (legacy as { reconciled?: boolean[] }).reconciled;
+    storage2.setItem("ibvs-bulk-op:" + legacy.id, JSON.stringify(legacy));
+    expect(loadBulkOperation(storage2, legacy.id)).not.toBeNull();
   });
 });
 

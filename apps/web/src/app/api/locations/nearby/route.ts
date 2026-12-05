@@ -1,4 +1,4 @@
-import { requireAccess } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody, requireAccess } from "@/server/mfa-gate";
 import { z } from "zod";
 import { currentActor } from "@/server/access";
 import { ApiError } from "@/server/service";
@@ -23,6 +23,8 @@ export async function GET(request: Request) {
       { headers },
     );
   } catch (error) {
+    if (error instanceof MfaError)
+      return Response.json(mfaErrorBody(error), { status: error.status, headers });
     if (error instanceof ApiError)
       return Response.json(
         { error: error.message },
