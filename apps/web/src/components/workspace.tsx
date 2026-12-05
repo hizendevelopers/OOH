@@ -523,18 +523,25 @@ export default function Workspace({
   }
   // "Move city visits" needs every open visit in the city, not just the loaded page: ids only, from the server.
   const [cityMovable, setCityMovable] = useState<{ assignment_id: string }[]>([]);
+  // Set when the city holds more open visits than the server lists at once: a move would then miss some.
+  const [cityMovableTruncated, setCityMovableTruncated] = useState(false);
   useEffect(() => {
     if (tab !== "assignments" || !city) {
       setCityMovable([]);
+      setCityMovableTruncated(false);
       return;
     }
     let active = true;
-    api<{ ids: string[] }>("assignments/open-ids?" + new URLSearchParams({ city }).toString())
+    api<{ ids: string[]; truncated?: boolean }>("assignments/open-ids?" + new URLSearchParams({ city }).toString())
       .then((r) => {
-        if (active) setCityMovable(r.ids.map((assignment_id) => ({ assignment_id })));
+        if (!active) return;
+        setCityMovable(r.ids.map((assignment_id) => ({ assignment_id })));
+        setCityMovableTruncated(r.truncated === true);
       })
       .catch(() => {
-        if (active) setCityMovable([]);
+        if (!active) return;
+        setCityMovable([]);
+        setCityMovableTruncated(false);
       });
     return () => {
       active = false;
@@ -1999,6 +2006,8 @@ export default function Workspace({
           <form
             onSubmit={async (e) => {
               e.preventDefault();
+              // A partial list would move only some of the city's visits: refuse rather than move part of it.
+              if (cityMovableTruncated) return;
               setBusy(true);
               setFormError("");
               try {
@@ -2041,6 +2050,13 @@ export default function Workspace({
               <bdi>{cityLabel(moveCityFrom, isAr)}</bdi> · {cityMovable.length}{" "}
               {locale === "ar" ? "زيارة قابلة للنقل" : "visits that can move"}
             </p>
+            {cityMovableTruncated && (
+              <div className="notice warning" role="alert">
+                {locale === "ar"
+                  ? `في هذه المدينة أكثر من ${cityMovable.length} زيارة مفتوحة، وهو أقصى عدد يمكن نقله دفعة واحدة. لم يُنقل شيء. انقل الزيارات حسب الموظف أو واحدة تلو الأخرى، أو اطلب المساعدة من الدعم الفني.`
+                  : `This city has more than ${cityMovable.length} open visits, the most that can be moved at once. Nothing has been moved. Move visits by worker or one at a time, or ask support for help.`}
+              </div>
+            )}
             <label>
               {locale === "ar" ? "الموظف الجديد" : "New worker"}
               <select
@@ -2069,7 +2085,7 @@ export default function Workspace({
               <button className="secondary" type="button" disabled={busy} onClick={() => setMoveCityFrom(null)}>
                 {t.cancel}
               </button>
-              <button className="primary" type="submit" disabled={busy}>
+              <button className="primary" type="submit" disabled={busy || cityMovableTruncated}>
                 {busy ? <LoaderCircle className="spin" size={16} /> : null}
                 {locale === "ar" ? "نقل الزيارات" : "Move visits"}
               </button>
