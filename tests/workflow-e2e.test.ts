@@ -110,7 +110,7 @@ const noiseJpeg = (w = 480, h = 360) =>
   sharp(randomBytes(w * h * 3), { raw: { width: w, height: h, channels: 3 } }).jpeg({ quality: 80 }).toBuffer();
 let exifWhen = "";
 let galleryCounter = 0;
-// 640x480 or larger: the review-time image analysis refuses JPEGs whose short edge is under 320 px (see BUG-01 below).
+// 640x480 or larger: gallery verification (and the review-time image analysis) refuse a short edge under 320 px (BUG-01).
 const galleryOriginal = (lat: number | null, lon: number | null, size = { width: 640, height: 480 }) =>
   jpegWithExif({ lat, lon, dateTime: exifWhen, width: size.width + ++galleryCounter, height: size.height });
 
@@ -594,52 +594,61 @@ describe("IBVS-009 negative paths that must stay refused", () => {
   });
 });
 
-describe("IBVS-009 discovered defects (documented, expected to fail until fixed)", () => {
-  // BUG-01: completeGalleryPhoto (apps/web/src/server/inspections.ts) approves a gallery JPEG without the 320 px
-  // short-edge rule that the camera path (inspections.ts completePhoto) and the review-time imageAnalysis
-  // (apps/web/src/server/image-analysis.ts) enforce. The visit is received, but every later risk assessment marks the
-  // photo "integrity_failure / missing_or_invalid_private_JPEG" with blocksApproval, so it can never be approved.
+describe("IBVS-009 discovered defects (fixed; regression tests)", () => {
+  // BUG-01 (fixed): completeGalleryPhoto (apps/web/src/server/inspections.ts) used to approve a gallery JPEG without
+  // the 320 px short-edge rule that the camera path (completePhoto) and the review-time imageAnalysis
+  // (apps/web/src/server/image-analysis.ts) enforce, so the visit was received but every later risk assessment marked
+  // the photo "integrity_failure / missing_or_invalid_private_JPEG" and it could never be approved. Gallery
+  // verification now applies the same shared minimum (MIN_PHOTO_SHORT_EDGE) before accepting the original.
   let bugReport: RiskReport | undefined;
-  it("BUG-01 (current behaviour) a 400x240 gallery original is approved at upload, then flagged as an integrity failure at review", async () => {
+  it("BUG-01 (fixed) a 400x240 gallery original is rejected at upload and blocks submission; a replacement at the 320 px minimum is accepted and approved", async () => {
     const task = await taskFor(worker, "WF-004");
     const onSite = { lat: SITE4.lat + 0.00003, lon: SITE4.lon };
     const [front, wide] = [await noiseJpeg(), await noiseJpeg()];
     const small = await galleryOriginal(SITE4.lat + 0.00005, SITE4.lon, { width: 400, height: 240 });
-    const begun = await call<Session>(worker, "POST", "inspections", {
+    const base = {
       operationId: randomUUID(),
       assignmentId: task.assignment_id,
       faceId: task.id,
       faceCode: task.code,
       assignmentVersion: task.version,
       challengeId: null,
+    };
+    const begun = await call<Session>(worker, "POST", "inspections", {
+      ...base,
       photos: [cameraMeta("front", front, onSite), cameraMeta("wide", wide, onSite), galleryMeta("angle_1", small)],
     });
     expect(begun.status).toBe(201);
     const id = begun.body.inspectionId;
     await upload(worker, id, "front", front);
     await upload(worker, id, "wide", wide);
-    expect((await upload(worker, id, "angle_1", small)).body.verification?.status).toBe("approved");
+    const rejected = await upload(worker, id, "angle_1", small);
+    expect(rejected.status).toBe(200);
+    expect(rejected.body.verification?.status).toBe("rejected");
+    expect(rejected.body.verification?.reasons.map((r) => r.code)).toEqual([expect.stringMatching(/^resolution_too_low:4\d\dx240$/)]);
+    const refusedSubmit = await call<{ details: { verification: { kind: string; status: string }[] } }>(worker, "POST", `inspections/${id}/submit`, {});
+    expect(refusedSubmit.status).toBe(422);
+    expect(refusedSubmit.body.details.verification.map((v) => `${v.kind}:${v.status}`)).toEqual(["angle_1:rejected"]);
+
+    // The worker re-picks; the same visit takes the replacement (shorter side exactly 320 px).
+    const replacement = await galleryOriginal(SITE4.lat + 0.00005, SITE4.lon, { width: 400, height: 320 });
+    const reopened = await call<Session>(worker, "POST", "inspections", {
+      ...base,
+      photos: [cameraMeta("front", front, onSite), cameraMeta("wide", wide, onSite), galleryMeta("angle_1", replacement)],
+    });
+    expect(reopened.status).toBe(201);
+    expect(reopened.body.inspectionId).toBe(id);
+    expect((await upload(worker, id, "angle_1", replacement)).body.verification).toEqual({ status: "approved", reasons: [] });
     expect((await call(worker, "POST", `inspections/${id}/submit`, {})).status).toBe(200);
     bugReport = await analyze(asAdmin(adminA), id);
-    expect(bugReport.signals).toContainEqual(
-      expect.objectContaining({ code: "integrity_failure", blocksApproval: true, evidence: { kind: "angle_1", reason: "missing_or_invalid_private_JPEG" } }),
-    );
     const d = await detail(asAdmin(adminA), id);
-    const refused = await call(asAdmin(adminA), "POST", `reviews/${id}/decision`, approval(d.review.version, bugReport.assessmentHash));
-    expect(refused).toMatchObject({ status: 422, body: { error: "Integrity failure requires resurvey" } });
+    const decided = await call<{ state: string }>(asAdmin(adminA), "POST", `reviews/${id}/decision`, approval(d.review.version, bugReport.assessmentHash));
+    expect(decided).toMatchObject({ status: 200, body: { state: bugReport.requiresIndependentReview ? "ambiguous" : "approved" } });
   });
-  // Desired invariant, which is violated today. This is deliberately NOT it.fails: it.fails passes on any thrown
-  // error, so a missing precondition (the test above failed or was skipped) would show green. Here the preconditions
-  // are ordinary assertions, and only the invariant itself is expected to fail, with its own assertion message.
-  // When BUG-01 is fixed this test goes red: then replace it with plain assertions of the invariant.
-  it("BUG-01 (open defect) a gallery original accepted at upload must not later block approval as an integrity failure", () => {
-    expect(bugReport, "precondition: the BUG-01 current-behaviour test must have run and produced a report").toBeDefined();
+  it("BUG-01 (fixed) a gallery original accepted at upload does not later block approval as an integrity failure", () => {
+    expect(bugReport, "precondition: the BUG-01 upload test must have run and produced a report").toBeDefined();
     const report = bugReport!;
-    expect(Array.isArray(report.signals)).toBe(true);
-    const invariant = () => {
-      expect(report.signals.map((s) => s.code), "BUG-01 invariant").not.toContain("integrity_failure");
-      expect(report.blocksApproval, "BUG-01 invariant").toBe(false);
-    };
-    expect(invariant).toThrow(/BUG-01 invariant/);
+    expect(report.signals.map((s) => s.code), "BUG-01 invariant").not.toContain("integrity_failure");
+    expect(report.blocksApproval, "BUG-01 invariant").toBe(false);
   });
 });

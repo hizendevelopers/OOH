@@ -133,6 +133,8 @@ export const fieldStrings = {
       "This photo has no location. Choose the original photo from your gallery with location turned on.",
     galleryWarnNoDate: "This photo has no capture date. Choose the original photo from your gallery.",
     galleryWarnUnreadable: "This photo's metadata cannot be read. Choose the original photo from your gallery.",
+    galleryWarnTooSmall:
+      "This photo is smaller than 320 pixels on its shorter side and will be rejected. Choose the original photo, not a screenshot or a resized copy.",
     galleryWarnOk: "Original photo selected. Location and date are checked by the server after upload.",
     connection_interrupted:
       "Sending was interrupted. It carries on by itself — keep this page open.",
@@ -282,6 +284,8 @@ export const fieldStrings = {
       "هذه الصورة لا تحتوي على موقع. اختر الصورة الأصلية من معرض هاتفك مع تفعيل الموقع.",
     galleryWarnNoDate: "هذه الصورة لا تحتوي على تاريخ التقاط. اختر الصورة الأصلية من معرض هاتفك.",
     galleryWarnUnreadable: "لا يمكن قراءة بيانات هذه الصورة. اختر الصورة الأصلية من معرض هاتفك.",
+    galleryWarnTooSmall:
+      "الضلع الأقصر لهذه الصورة أقل من 320 بكسل وسيتم رفضها. اختر الصورة الأصلية، لا لقطة شاشة أو نسخة مصغّرة.",
     galleryWarnOk: "تم اختيار الصورة الأصلية. يتحقق الخادم من الموقع والتاريخ بعد الرفع.",
     connection_interrupted:
       "توقّف الإرسال مؤقتاً. سيُستأنف تلقائياً — أبقِ هذه الصفحة مفتوحة.",

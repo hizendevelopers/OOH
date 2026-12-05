@@ -5,6 +5,7 @@ import { distanceM, locationFlag, normalizeBrandKey } from "@ibvs/domain";
 import {
   inspectionInput,
   CHUNK_SIZE,
+  MIN_PHOTO_SHORT_EDGE,
   allPhotoKinds,
   type InspectionInput,
   type UploadSession,
@@ -397,14 +398,14 @@ export async function completePhoto(actor: Actor, id: string, kind: PhotoKind) {
         dimensions.format !== "jpeg" ||
         !dimensions.width ||
         !dimensions.height ||
-        Math.min(dimensions.width, dimensions.height) < 320
+        Math.min(dimensions.width, dimensions.height) < MIN_PHOTO_SHORT_EDGE
       )
         throw new Error("Dimensions");
       await image.stats();
     } catch {
       throw new ApiError(
         422,
-        "Invalid JPEG; use camera photos at least 320px, up to 24 megapixels",
+        `Invalid JPEG; use camera photos at least ${MIN_PHOTO_SHORT_EDGE}px, up to 24 megapixels`,
       );
     }
     const key = `${id}/${kind}/original-${photo.expected_hash}`;
@@ -693,6 +694,26 @@ async function storedVerification(db: Database, mediaId: string) {
     : null;
 }
 
+// Displayed size of a gallery original, read from its bytes (never from the browser). JPEG is read with
+// the same sharp options as the review-time image analysis (image-analysis.ts); HEIC/HEIF size comes from
+// the container (sharp/libheif reads it without decoding HEVC pixels). EXIF/container orientation is
+// applied; a quarter turn swaps width and height but never changes the shorter side the rule measures.
+// null when the size cannot be read.
+async function galleryDimensions(bytes: Buffer, format: ImageFormat) {
+  try {
+    const metadata = await sharp(
+      bytes,
+      format === "jpeg" ? { limitInputPixels: 24000000, failOn: "warning" } : { failOn: "none" },
+    ).metadata();
+    if (format === "jpeg" && metadata.format !== "jpeg") return null;
+    const width = metadata.autoOrient?.width ?? metadata.width;
+    const height = metadata.autoOrient?.height ?? metadata.height;
+    return width && height ? { width, height } : null;
+  } catch {
+    return null;
+  }
+}
+
 // Verifies one gallery original after its bytes are complete. The original is stored unchanged first;
 // the decision is then appended. A rejected original stays as evidence, but it blocks submission.
 async function completeGalleryPhoto(
@@ -714,6 +735,9 @@ async function completeGalleryPhoto(
       format = null;
     }
   }
+  const dimensions = format ? await galleryDimensions(bytes, format) : null;
+  // A JPEG whose size cannot be read cannot be analysed at review either, so it is not a readable original.
+  if (format === "jpeg" && !dimensions) format = null;
   // Visit window: from the assignment's start (site calendar date) to its due date.
   const [visit] = await db.query<{ start_date: string; end_date: string }>(
     "SELECT to_char(created_at AT TIME ZONE $2,'YYYY-MM-DD') AS start_date, due_date::text AS end_date FROM assignments WHERE id=$1",
@@ -726,6 +750,7 @@ async function completeGalleryPhoto(
   const uploadedAtMs = Date.now();
   const decision: Decision = decideGalleryPhoto({
     format,
+    dimensions,
     exif,
     uploadedAtMs,
     nowMs: uploadedAtMs,
