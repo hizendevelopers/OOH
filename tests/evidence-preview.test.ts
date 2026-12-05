@@ -1,14 +1,27 @@
 // IBVS-005: HEIC/HEIF evidence must be viewable in every supported browser without ever changing the
 // original. The route is called as the browser would; only the signed-in session is a test double.
+//
+// tests/fixtures/synthetic-hevc-128x96.heic is a real HEVC-coded HEIC, made for this test and free of
+// any personal data or location: ffmpeg's synthetic "testsrc" pattern, one frame encoded with libx265
+// (`ffmpeg -f lavfi -i testsrc=s=128x96 -frames:v 1 -pix_fmt yuv420p -c:v libx265 -f hevc`), then
+// wrapped in a minimal HEIF container (ftyp heic, meta/hdlr pict, pitm, iloc, iinf/infe hvc1,
+// iprp/ipco hvcC + ispe, ipma, mdat). The prebuilt sharp cannot decode it; heic-decode can.
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import sharp from "sharp";
 import { testDirectory } from "../scripts/test-directory";
 import { migrate } from "../scripts/migrate";
 import { closeDb, getDb } from "../apps/web/src/server/db";
 import { importCsv, assign, assignments, inventory } from "../apps/web/src/server/service";
 import { beginInspection, completePhoto, uploadPart } from "../apps/web/src/server/inspections";
-import { PREVIEW_MAX_SIDE, setHeicDecoderForTests } from "../apps/web/src/server/evidence-media";
+import {
+  PREVIEW_MAX_SIDE,
+  PREVIEW_RETRY_AFTER_SECONDS,
+  setHeicDecoderForTests,
+  setPreviewLimitsForTests,
+} from "../apps/web/src/server/evidence-media";
 import type { ServerActor } from "../apps/web/src/server/mfa-gate";
 import type { InspectionInput } from "../packages/domain/src/inspection";
 import { baghdadExifText, jpegWithExif } from "./helpers/exif-jpeg";
@@ -39,20 +52,45 @@ async function realHeif() {
   bytes.write("mif1", 8, "ascii");
   return bytes;
 }
-// An iPhone-style HEIC header ("heic" brand) whose image cannot be decoded by sharp: it stands for an
-// HEVC-coded photo, which the prebuilt sharp cannot decode.
-const undecodableHeic = () =>
-  Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypheic", "ascii"), Buffer.from([0, 0, 0, 0]), Buffer.from("mif1heic", "ascii"), randomBytes(2048)]);
+const hevc = readFileSync(path.join(import.meta.dirname, "fixtures", "synthetic-hevc-128x96.heic"));
+// The same container with its coded picture zeroed: it parses, but the HEVC decoder fails on it.
+function malformedHevc() {
+  const bytes = Buffer.from(hevc);
+  bytes.fill(0, bytes.indexOf("mdat") + 8);
+  return bytes;
+}
+// The same file declaring 6000x5000 (30 MP) in its ispe property: refused before any decoding.
+function oversizedHevc() {
+  const bytes = Buffer.from(hevc);
+  const ispe = bytes.indexOf("ispe");
+  bytes.writeUInt32BE(6000, ispe + 8);
+  bytes.writeUInt32BE(5000, ispe + 12);
+  return bytes;
+}
 
+const kinds = ["front", "wide", "angle_1", "angle_2", "angle_3", "angle_4"] as const;
+type Kind = (typeof kinds)[number];
+// front: JPEG; wide: AV1 HEIF; angle_1: real HEVC HEIC; angle_2: malformed HEVC HEIC;
+// angle_3: not an image format the server accepts; angle_4: HEIC declaring too many pixels.
+const originals = {} as Record<Kind, Buffer>;
 let inspectionId = "";
-const originals: Record<"front" | "wide" | "angle_1", Buffer> = {} as never;
 
-async function get(actor: ServerActor, path: string) {
+async function get(actor: ServerActor, url: string) {
   session.actor = actor;
-  const response = await GET(new Request(`http://localhost:3000/api/inspections/${path}`));
-  return response;
+  return GET(new Request(`http://localhost:3000/api/inspections/${url}`));
 }
 const bytesOf = async (response: Response) => Buffer.from(await response.arrayBuffer());
+const preview = (kind: Kind) => get(admin, `${inspectionId}/media/${kind}?variant=preview`);
+
+// The real heic-decode, counting its calls.
+let realDecodes = 0;
+const countingRealDecoder = async () => {
+  const real = (await import("heic-decode")).default;
+  return (input: { buffer: Uint8Array }) => {
+    realDecodes++;
+    return real(input);
+  };
+};
 
 beforeAll(async () => {
   delete process.env.DATABASE_URL;
@@ -76,7 +114,10 @@ beforeAll(async () => {
 
   originals.front = await jpegWithExif({ lat: 33, lon: 44, dateTime: baghdadExifText(Date.now() - 600000), width: 320, height: 240 });
   originals.wide = await realHeif();
-  originals.angle_1 = undecodableHeic();
+  originals.angle_1 = hevc;
+  originals.angle_2 = malformedHevc();
+  originals.angle_3 = Buffer.concat([Buffer.from("GIF89a", "ascii"), randomBytes(512)]);
+  originals.angle_4 = oversizedHevc();
   const at = new Date().toISOString();
   const input: InspectionInput = {
     operationId: crypto.randomUUID(),
@@ -85,7 +126,7 @@ beforeAll(async () => {
     faceCode: face.code,
     assignmentVersion: task.version,
     challengeId: null,
-    photos: (["front", "wide", "angle_1"] as const).map((kind) => ({
+    photos: kinds.map((kind) => ({
       kind,
       bytes: originals[kind].length,
       sha256: digest(originals[kind]),
@@ -95,16 +136,23 @@ beforeAll(async () => {
       source: "gallery" as const,
     })),
   };
-  const started = await beginInspection(worker, input);
-  inspectionId = started.inspectionId;
-  for (const kind of ["front", "wide", "angle_1"] as const) {
+  inspectionId = (await beginInspection(worker, input)).inspectionId;
+  for (const kind of kinds) {
     await uploadPart(worker, inspectionId, kind, 0, originals[kind]);
     await completePhoto(worker, inspectionId, kind);
   }
 });
 afterAll(closeDb);
-beforeEach(() => setHeicDecoderForTests(null));
-afterEach(() => setHeicDecoderForTests(null));
+beforeEach(() => {
+  setHeicDecoderForTests(null);
+  setPreviewLimitsForTests(null);
+  realDecodes = 0;
+});
+afterEach(() => {
+  setHeicDecoderForTests(null);
+  setPreviewLimitsForTests(null);
+  vi.restoreAllMocks();
+});
 
 it("serves each original unchanged with the content type of its real format", async () => {
   const front = await get(admin, `${inspectionId}/media/front`);
@@ -128,45 +176,141 @@ it("serves each original unchanged with the content type of its real format", as
   const download = await get(admin, `${inspectionId}/media/angle_1?download=1`);
   expect(download.headers.get("content-disposition")).toBe('attachment; filename="angle_1.heic"');
   expect(digest(await bytesOf(download))).toBe(digest(originals.angle_1));
+
+  const unknown = await get(admin, `${inspectionId}/media/angle_3`);
+  expect(unknown.headers.get("content-type")).toBe("application/octet-stream");
+  expect(unknown.headers.get("content-disposition")).toBe('attachment; filename="angle_3.bin"');
 });
 
 it("draws a JPEG preview of a HEIF original, without metadata, and passes a JPEG original through", async () => {
-  const preview = await get(admin, `${inspectionId}/media/wide?variant=preview`);
-  expect(preview.status).toBe(200);
-  expect(preview.headers.get("content-type")).toBe("image/jpeg");
-  expect(preview.headers.get("x-evidence-variant")).toBe("preview");
-  expect(preview.headers.get("x-evidence-original-sha256")).toBe(digest(originals.wide));
-  expect(preview.headers.get("content-disposition")).toBe('inline; filename="wide-preview.jpg"');
-  const jpeg = await bytesOf(preview);
-  const meta = await sharp(jpeg).metadata();
+  const response = await preview("wide");
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("image/jpeg");
+  expect(response.headers.get("x-evidence-variant")).toBe("preview");
+  expect(response.headers.get("x-evidence-original-sha256")).toBe(digest(originals.wide));
+  expect(response.headers.get("content-disposition")).toBe('inline; filename="wide-preview.jpg"');
+  const meta = await sharp(await bytesOf(response)).metadata();
   expect(meta).toMatchObject({ format: "jpeg", width: 640, height: 480 });
   expect(meta.exif).toBeUndefined();
 
-  const front = await get(admin, `${inspectionId}/media/front?variant=preview`);
+  const front = await preview("front");
   expect(front.headers.get("x-evidence-variant")).toBe("original");
   expect(digest(await bytesOf(front))).toBe(digest(originals.front));
 });
 
-it("draws an HEVC-coded HEIC preview with the in-process decoder, scaled to the preview size", async () => {
-  const decoded: Buffer[] = [];
-  setHeicDecoderForTests(async () => async ({ buffer }) => {
-    decoded.push(Buffer.from(buffer));
+it("decodes a real HEVC-coded HEIC with the real heic-decode, and serves the next view from memory", async () => {
+  setHeicDecoderForTests(countingRealDecoder);
+  const response = await preview("angle_1");
+  expect(response.status).toBe(200);
+  expect(response.headers.get("x-evidence-variant")).toBe("preview");
+  expect(response.headers.get("x-evidence-format")).toBe("heic");
+  const jpeg = await bytesOf(response);
+  expect(await sharp(jpeg).metadata()).toMatchObject({ format: "jpeg", width: 128, height: 96 });
+  // The test pattern has colour bars: a decoded picture, not a blank one.
+  const { channels } = await sharp(jpeg).stats();
+  expect(Math.max(...channels.map((c) => c.stdev))).toBeGreaterThan(20);
+  expect(realDecodes).toBe(1);
+  expect((await preview("angle_1")).status).toBe(200);
+  expect(realDecodes).toBe(1);
+});
+
+it("scales a large decoded HEIC down to the preview size", async () => {
+  setHeicDecoderForTests(async () => async () => {
     const width = 4032, height = 3024;
     return { width, height, data: new Uint8ClampedArray(width * height * 4).fill(200) };
   });
-  const preview = await get(admin, `${inspectionId}/media/angle_1?variant=preview`);
-  expect(preview.status).toBe(200);
-  expect(preview.headers.get("content-type")).toBe("image/jpeg");
-  expect(preview.headers.get("x-evidence-variant")).toBe("preview");
-  expect(await sharp(await bytesOf(preview)).metadata()).toMatchObject({ format: "jpeg", width: PREVIEW_MAX_SIDE, height: 1536 });
-  // The decoder was given the original bytes, exactly.
-  expect(decoded.map(digest)).toEqual([digest(originals.angle_1)]);
-  // A second view comes from memory, not another decode.
-  expect((await get(admin, `${inspectionId}/media/angle_1?variant=preview`)).status).toBe(200);
-  expect(decoded).toHaveLength(1);
+  const response = await preview("angle_1");
+  expect(await sharp(await bytesOf(response)).metadata()).toMatchObject({ format: "jpeg", width: PREVIEW_MAX_SIDE, height: 1536 });
 });
 
-it("never changes the stored original, its hash, format or verdict when previews are drawn", async () => {
+it("answers 415 when the real decoder fails on a malformed HEIC, and the original stays downloadable", async () => {
+  const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  vi.spyOn(console, "log").mockImplementation(() => undefined); // libheif reports its own failure
+  setHeicDecoderForTests(countingRealDecoder);
+  const failed = await preview("angle_2");
+  expect(failed.status).toBe(415);
+  expect(await failed.json()).toMatchObject({ details: { code: "PREVIEW_UNAVAILABLE", format: "heic" } });
+  expect(realDecodes).toBe(1);
+  const logged = errors.mock.calls.map((c) => String(c[0]));
+  expect(logged.some((line) => line.includes("evidence_preview_failed"))).toBe(true);
+  expect(logged.join("\n")).not.toContain(inspectionId);
+  const original = await get(admin, `${inspectionId}/media/angle_2?download=1`);
+  expect(original.status).toBe(200);
+  expect(digest(await bytesOf(original))).toBe(digest(originals.angle_2));
+});
+
+it("refuses without decoding: an unknown format, and a HEIC declaring more than 24 MP", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const decoder = vi.fn();
+  setHeicDecoderForTests(async () => decoder);
+  for (const [kind, format] of [["angle_3", "unknown"], ["angle_4", "heic"]] as const) {
+    const response = await preview(kind);
+    expect(response.status).toBe(415);
+    expect(await response.json()).toMatchObject({ details: { code: "PREVIEW_UNAVAILABLE", format } });
+  }
+  expect(decoder).not.toHaveBeenCalled();
+  // The originals are still there, unchanged.
+  for (const kind of ["angle_3", "angle_4"] as const)
+    expect(digest(await bytesOf(await get(admin, `${inspectionId}/media/${kind}?download=1`)))).toBe(digest(originals[kind]));
+});
+
+it("bounds the decode queue (503 PREVIEW_BUSY), shares one decode per original, and times out a slow decode", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => (started = resolve));
+  let finish!: (error: Error) => void;
+  let calls = 0;
+  setHeicDecoderForTests(async () => () => {
+    calls++;
+    started();
+    return new Promise((_, reject) => (finish = reject));
+  });
+  setPreviewLimitsForTests({ maxWaiting: 0, decodeTimeoutMs: 300 });
+  const first = preview("angle_1");
+  await begun;
+  // Another original while the only slot is busy and no one may wait: refused, retry later.
+  const refused = await preview("angle_2");
+  expect(refused.status).toBe(503);
+  expect(await refused.json()).toMatchObject({
+    details: { code: "PREVIEW_BUSY", retryAfterSeconds: PREVIEW_RETRY_AFTER_SECONDS },
+  });
+  // The same original joins the decode already running instead of queueing another.
+  const joined = preview("angle_1");
+  // The decode never finishes: both requests stop waiting at the timeout and are offered the original.
+  expect((await first).status).toBe(415);
+  expect((await joined).status).toBe(415);
+  expect(calls).toBe(1);
+  // The slot is held until the stuck work really ends, then freed for the next preview.
+  expect((await preview("angle_2")).status).toBe(503);
+  finish(new Error("stopped"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  setHeicDecoderForTests(null);
+  setPreviewLimitsForTests(null);
+  expect((await preview("angle_1")).status).toBe(200);
+});
+
+it("lets a bounded number of requests wait their turn", async () => {
+  let finish!: () => void;
+  const decoder = vi.fn(async () => {
+    if (decoder.mock.calls.length === 1) await new Promise<void>((resolve) => (finish = resolve));
+    return { width: 4, height: 4, data: new Uint8ClampedArray(64).fill(90) };
+  });
+  setHeicDecoderForTests(async () => decoder);
+  setPreviewLimitsForTests({ maxWaiting: 1 });
+  const first = preview("angle_1");
+  await vi.waitFor(() => expect(decoder).toHaveBeenCalledTimes(1));
+  const second = preview("angle_2"); // waits
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect((await preview("wide")).status).toBe(503); // AV1 HEIF also needs the slot; queue is full
+  finish();
+  expect((await first).status).toBe(200);
+  expect((await second).status).toBe(200);
+  expect(decoder).toHaveBeenCalledTimes(2);
+});
+
+it("never changes the stored originals, their hashes, formats or verdicts when previews are drawn", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  vi.spyOn(console, "log").mockImplementation(() => undefined);
   const db = await getDb();
   const snapshot = async () => ({
     media: await db.query("SELECT kind, server_hash, expected_hash, object_key, original_format, receipt_id FROM media_evidence WHERE inspection_id=$1 ORDER BY kind", [inspectionId]),
@@ -174,16 +318,15 @@ it("never changes the stored original, its hash, format or verdict when previews
     objects: await db.query("SELECT key, sha256, bytes, data FROM evidence_objects ORDER BY key"),
   });
   const before = await snapshot();
-  setHeicDecoderForTests(async () => async () => ({ width: 8, height: 8, data: new Uint8ClampedArray(256) }));
-  for (const kind of ["front", "wide", "angle_1"]) await get(admin, `${inspectionId}/media/${kind}?variant=preview`);
+  for (const kind of kinds) await preview(kind);
   const after = await snapshot();
   expect(after).toEqual(before);
-  // No preview was written anywhere (the object list is identical), and every stored object, the three
-  // originals included, still hashes to its record.
-  expect((after.objects as { key: string }[]).filter((o) => o.key.includes("/original-"))).toHaveLength(3);
+  // No preview was written anywhere (the object list is identical), and every stored object still
+  // hashes to its record.
+  expect((after.objects as { key: string }[]).filter((o) => o.key.includes("/original-"))).toHaveLength(kinds.length);
   expect((after.objects as { key: string }[]).some((o) => o.key.includes("preview"))).toBe(false);
   for (const row of after.objects as { sha256: string; data: Uint8Array }[]) expect(digest(Buffer.from(row.data))).toBe(row.sha256);
-  for (const kind of ["front", "wide", "angle_1"] as const) {
+  for (const kind of kinds) {
     const media = (after.media as { kind: string; server_hash: string }[]).find((m) => m.kind === kind)!;
     expect(media.server_hash).toBe(digest(originals[kind]));
   }
@@ -192,7 +335,7 @@ it("never changes the stored original, its hash, format or verdict when previews
 it("refuses the original and the preview to another organization and to another worker", async () => {
   for (const actor of [otherAdmin, otherWorker])
     for (const query of ["", "?variant=preview", "?download=1"]) {
-      const response = await get(actor, `${inspectionId}/media/wide${query}`);
+      const response = await get(actor, `${inspectionId}/media/angle_1${query}`);
       expect(response.status).toBe(404);
       expect(response.headers.get("content-type")).toContain("application/json");
     }
@@ -200,24 +343,4 @@ it("refuses the original and the preview to another organization and to another 
   expect((await get(worker, `${inspectionId}/media/wide?variant=preview`)).status).toBe(200);
   // Unknown variants are refused, not served as originals.
   expect((await get(admin, `${inspectionId}/media/wide?variant=thumbnail`)).status).toBe(422);
-});
-
-it("answers 415 with a code when a preview cannot be drawn, and the original stays downloadable", async () => {
-  const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
-  setHeicDecoderForTests(async () => async () => {
-    throw new Error("Unsupported HEVC stream");
-  });
-  const failed = await get(admin, `${inspectionId}/media/angle_1?variant=preview`);
-  expect(failed.status).toBe(415);
-  expect(await failed.json()).toMatchObject({ details: { code: "PREVIEW_UNAVAILABLE", format: "heic" } });
-  // Also when no decoder is available at all (the real one, unless installed, or garbage input for it).
-  setHeicDecoderForTests(null);
-  expect((await get(admin, `${inspectionId}/media/angle_1?variant=preview`)).status).toBe(415);
-  const logged = errors.mock.calls.map((c) => String(c[0]));
-  expect(logged.some((line) => line.includes("evidence_preview_failed"))).toBe(true);
-  expect(logged.join("\n")).not.toContain(inspectionId);
-  errors.mockRestore();
-  const original = await get(admin, `${inspectionId}/media/angle_1?download=1`);
-  expect(original.status).toBe(200);
-  expect(digest(await bytesOf(original))).toBe(digest(originals.angle_1));
 });
