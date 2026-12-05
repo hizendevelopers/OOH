@@ -1,0 +1,8 @@
+{
+  "name": "main-linear-history",
+  "target": "branch",
+  "enforcement": "disabled",
+  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "bypass_actors": [],
+  "rules": [ { "type": "required_linear_history" } ]
+}
