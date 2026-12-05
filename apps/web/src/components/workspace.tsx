@@ -43,6 +43,25 @@ import { Submissions } from "./submissions";
 import { LocationFlags, cityCounts, needsLocationAttention } from "./city-tabs";
 import { cityLine, cityName as cityLabel } from "@ibvs/domain";
 import { localizeError } from "@/lib/server-messages";
+import { useStepUpPrompt } from "./step-up-dialog";
+import {
+  createBulkOperation,
+  discardBulkOperation,
+  listUnfinishedOperations,
+  loadBulkOperation,
+  runBulkOperation,
+  type BulkProgress,
+  type BulkState,
+  type BulkSummary,
+} from "./bulk-runner";
+import {
+  assignOperation,
+  moveCityOperation,
+  moveCityTotals,
+  type AssignParams,
+  type MoveCityParams,
+  type MoveCityResult,
+} from "./bulk-operations";
 type Tab = "overview" | "inventory" | "assignments" | "submissions" | "workers" | "audit";
 type Summary = {
   faces: number;
@@ -170,7 +189,11 @@ const words = {
 };
 // Visits fetched per request on the administrator's visit list (the server allows up to 500).
 const TASK_PAGE_SIZE = 100;
-async function api<T>(url: string, body?: unknown): Promise<T> {
+// Set by the workspace while it is mounted. When a change is refused only because the administrator's
+// 15-minute second-factor window has passed, the server applied nothing, so after a successful step-up
+// (a fresh authenticator code, no sign-out) the same request is sent once more.
+let stepUpHandler: (() => Promise<boolean>) | null = null;
+async function api<T>(url: string, body?: unknown, retried = false): Promise<T> {
   const r = await fetch("/api/" + url, {
     cache: "no-store",
     ...(body
@@ -186,6 +209,16 @@ async function api<T>(url: string, body?: unknown): Promise<T> {
     throw new Error("Session expired");
   }
   const data = await r.json();
+  if (
+    !r.ok &&
+    r.status === 403 &&
+    data.action === "mfa_step_up_required" &&
+    body &&
+    !retried &&
+    stepUpHandler &&
+    (await stepUpHandler())
+  )
+    return api<T>(url, body, true);
   if (!r.ok) throw new Error(data.error || "Request failed");
   return data as T;
 }
@@ -319,6 +352,72 @@ export default function Workspace({
     [formError, setFormError] = useState("");
   const t = words[locale];
   const isAr = locale === "ar";
+  // Re-verifies the administrator's second factor without signing out (IBVS-007).
+  const { requestStepUp, stepUpDialog } = useStepUpPrompt(locale);
+  useEffect(() => {
+    stepUpHandler = requestStepUp;
+    return () => {
+      if (stepUpHandler === requestStepUp) stepUpHandler = null;
+    };
+  }, [requestStepUp]);
+  // Long bulk changes left unfinished in this tab (paused for a code, connection lost, or page reloaded).
+  const [unfinished, setUnfinished] = useState<BulkState[]>([]);
+  const refreshUnfinished = useCallback(() => {
+    setUnfinished(listUnfinishedOperations(sessionStorage, actor.id));
+  }, [actor.id]);
+  useEffect(() => {
+    refreshUnfinished();
+  }, [refreshUnfinished]);
+  function bulkMessage(s: BulkSummary): string {
+    const done = s.appliedItems + s.alreadyAppliedItems;
+    const parts = [isAr ? `اكتمل ${done} من ${s.totalItems}` : `${done} of ${s.totalItems} done`];
+    if (s.conflicts.length)
+      parts.push(
+        isAr
+          ? `${s.conflicts.length} لم تُطبّق (مكلّفة لموظف آخر أو غير موجودة)`
+          : `${s.conflicts.length} could not be applied (held by another worker or not found)`,
+      );
+    if (s.failure) parts.push(localizeError(s.failure.message, isAr));
+    if (s.status === "paused") parts.push(isAr ? "متوقف مؤقتاً — يمكنك المتابعة" : "Paused — you can resume");
+    if (s.status === "interrupted")
+      parts.push(isAr ? "انقطع الاتصال — المتابعة تتحقق أولاً مما طُبّق" : "Connection lost — resuming checks what was applied first");
+    return parts.join(" · ");
+  }
+  function runAssign(state: BulkState<AssignParams>, onProgress?: (p: BulkProgress) => void) {
+    const op = assignOperation();
+    return runBulkOperation(state, { storage: sessionStorage, send: op.send, reconcile: op.reconcile, onStepUpRequired: requestStepUp, onProgress });
+  }
+  function runMoveCity(state: BulkState<MoveCityParams, MoveCityResult>, onProgress?: (p: BulkProgress) => void) {
+    const op = moveCityOperation();
+    return runBulkOperation(state, { storage: sessionStorage, send: op.send, reconcile: op.reconcile, onStepUpRequired: requestStepUp, onProgress });
+  }
+  // Ends a run: a finished one shows its result; anything else keeps its saved progress for Resume.
+  async function finishBulk(s: BulkSummary, success: () => void) {
+    refreshUnfinished();
+    if (s.status === "completed" && !s.conflicts.length) success();
+    else setFormError(bulkMessage(s));
+    await load();
+  }
+  async function resumeBulk(id: string) {
+    const state = loadBulkOperation(sessionStorage, id);
+    if (!state) return refreshUnfinished();
+    setBusy(true);
+    setFormError("");
+    setError("");
+    try {
+      const s =
+        state.kind === "move-city"
+          ? await runMoveCity(state as BulkState<MoveCityParams, MoveCityResult>)
+          : await runAssign(state as BulkState<AssignParams>);
+      refreshUnfinished();
+      setToast(bulkMessage(s));
+      await load();
+    } catch (e) {
+      setError(localizeError((e as Error).message, isAr));
+    } finally {
+      setBusy(false);
+    }
+  }
   const metre = isAr ? "م" : "m";
   useEffect(() => {
     const saved = localStorage.getItem("ibvs-locale");
@@ -555,49 +654,50 @@ export default function Workspace({
     setBusy(true);
     setFormError("");
     const data = new FormData(e.currentTarget);
-    // A whole city can hold more sites than one request accepts, so send them in batches.
-    const batchSize = 200;
-    let done = 0;
+    // A whole city can hold more sites than one request accepts, so the runner sends batches of 200. It saves its
+    // progress, asks for an authenticator code if the 15-minute window passes mid-run, and never resends a batch
+    // the server already applied.
     try {
-      for (let start = 0; start < selected.length; start += batchSize) {
-        if (selected.length > batchSize)
-          setAssignProgress(
-            locale === "ar"
-              ? `جارٍ التكليف: ${done} من ${selected.length}`
-              : `Assigning ${done} of ${selected.length}…`,
-          );
-        const batch = selected.slice(start, start + batchSize);
-        await api("assignments", {
-          faceIds: batch,
-          workerId: data.get("worker"),
-          dueDate: data.get("due"),
-        });
-        done += batch.length;
-      }
-      setModal(null);
-      setSelected([]);
-      setAssignCity(null);
-      setToast(
-        locale === "ar"
-          ? `تم إنشاء ${done} مهمة`
-          : `${done} ${done === 1 ? "assignment" : "assignments"} created`,
+      const state = createBulkOperation<AssignParams>(sessionStorage, {
+        kind: "assign",
+        userId: actor.id,
+        params: { workerId: String(data.get("worker")), dueDate: String(data.get("due")) },
+        items: selected,
+        batchSize: assignOperation().batchSize,
+      });
+      const s = await runAssign(state, (p) =>
+        setAssignProgress(
+          p.phase === "waiting_for_step_up"
+            ? isAr
+              ? "بانتظار رمز المصادقة…"
+              : "Waiting for your authenticator code…"
+            : isAr
+              ? `جارٍ التكليف: ${p.completedItems} من ${p.totalItems}`
+              : `Assigning ${p.completedItems} of ${p.totalItems}…`,
+        ),
       );
-      navigate("assignments");
-      await load();
+      const done = s.appliedItems + s.alreadyAppliedItems;
+      await finishBulk(s, () => {
+        setModal(null);
+        setSelected([]);
+        setAssignCity(null);
+        setToast(
+          locale === "ar"
+            ? `تم إنشاء ${done} مهمة`
+            : `${done} ${done === 1 ? "assignment" : "assignments"} created`,
+        );
+        navigate("assignments");
+      });
+      // Finished with conflicts: nothing is left to send (the message lists what could not be applied).
+      // Paused, stopped or interrupted: the saved run continues from the Resume notice, not a new submit.
+      if (s.status === "completed" && s.conflicts.length) setSelected([]);
+      if (s.status !== "completed") {
+        setModal(null);
+        setSelected([]);
+        setToast(bulkMessage(s));
+      }
     } catch (e) {
-      const message = (e as Error).message;
-      setFormError(
-        done
-          ? locale === "ar"
-            ? `تم تكليف ${done} من ${selected.length} قبل الخطأ: ${localizeError(message, true)}`
-            : `${done} of ${selected.length} were assigned before this error: ${message}`
-          : localizeError(message, isAr),
-      );
-      if (done) {
-        // Keep only the sites that are still unassigned, so retrying does not repeat the first batches.
-        setSelected(selected.slice(done));
-        await load();
-      }
+      setFormError(localizeError((e as Error).message, isAr));
     } finally {
       setAssignProgress("");
       setBusy(false);
@@ -658,6 +758,7 @@ export default function Workspace({
     : cityCounts(tasks);
   return (
     <div className="app-shell">
+      {stepUpDialog}
       <a href="#main" className="skip-link">
         {isAr ? "انتقل إلى المحتوى" : "Skip to content"}
       </a>
@@ -774,6 +875,36 @@ export default function Workspace({
               {t.offline}
             </div>
           )}
+          {unfinished.map((op) => {
+            const done = op.status.filter((b) => b === "done").length;
+            return (
+              <div key={op.id} className="notice warning" role="status">
+                <TriangleAlert size={18} />
+                <span>
+                  {op.kind === "move-city"
+                    ? isAr
+                      ? `نقل زيارات مدينة لم يكتمل (${done} من ${op.batches.length} دفعات).`
+                      : `Moving city visits did not finish (${done} of ${op.batches.length} batches).`
+                    : isAr
+                      ? `تكليف المواقع لم يكتمل (${done} من ${op.batches.length} دفعات).`
+                      : `Assigning sites did not finish (${done} of ${op.batches.length} batches).`}
+                </span>
+                <button className="secondary" disabled={busy} onClick={() => void resumeBulk(op.id)}>
+                  {isAr ? "متابعة" : "Resume"}
+                </button>
+                <button
+                  className="text-button"
+                  disabled={busy}
+                  onClick={() => {
+                    discardBulkOperation(sessionStorage, op.id);
+                    refreshUnfinished();
+                  }}
+                >
+                  {isAr ? "تجاهل" : "Discard"}
+                </button>
+              </div>
+            );
+          })}
           {actor.organizationId === "demo-iraq" && (
             <div className="demo-label">
               <Radio size={13} />
@@ -1871,18 +2002,18 @@ export default function Workspace({
               setBusy(true);
               setFormError("");
               try {
-                // A whole city can hold more visits than one request accepts, so send them in batches.
-                let moved = 0;
-                let kept = 0;
-                const ids = cityMovable.map((t) => t.assignment_id);
-                for (let at = 0; at < ids.length; at += 200) {
-                  const result = await api<{ moved: number; kept: { assignmentId: string }[] }>(
-                    "assignments/move-city",
-                    { assignmentIds: ids.slice(at, at + 200), workerId: moveWorker },
-                  );
-                  moved += result.moved;
-                  kept += result.kept.length;
-                }
+                // A whole city can hold more visits than one request accepts, so the runner sends batches of 200,
+                // pausing for an authenticator code if the 15-minute window passes mid-run. Resending is safe here.
+                const state = createBulkOperation<MoveCityParams>(sessionStorage, {
+                  kind: "move-city",
+                  userId: actor.id,
+                  params: { workerId: moveWorker },
+                  items: cityMovable.map((t) => t.assignment_id),
+                  batchSize: moveCityOperation().batchSize,
+                });
+                const s = await runMoveCity(state as BulkState<MoveCityParams, MoveCityResult>);
+                const { moved, kept } = moveCityTotals(s.results);
+                await finishBulk(s, () => {
                 setMoveCityFrom(null);
                 setToast(
                   kept
@@ -1893,7 +2024,7 @@ export default function Workspace({
                       ? `نُقلت ${moved} زيارة.`
                       : `${moved} visits moved.`,
                 );
-                await load();
+                });
               } catch (error) {
                 setFormError(localizeError((error as Error).message, isAr));
               } finally {
