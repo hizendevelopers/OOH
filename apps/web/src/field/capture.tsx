@@ -393,6 +393,7 @@ export default function Capture({
                   {galleryNotice.warnings.includes("unreadable") && (
                     <p>{t.galleryWarnUnreadable}</p>
                   )}
+                  {galleryNotice.warnings.includes("too_small") && <p>{t.galleryWarnTooSmall}</p>}
                 </>
               )}
             </div>

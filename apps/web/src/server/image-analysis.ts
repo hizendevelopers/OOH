@@ -1,5 +1,6 @@
 import sharp from "sharp";
 import { createHash } from "node:crypto";
+import { MIN_PHOTO_SHORT_EDGE } from "../../../../packages/domain/src/inspection";
 export const IMAGE_ALGORITHM = "jpeg-dct64-v1";
 export const sha256 = (bytes: Buffer | string) =>
   createHash("sha256").update(bytes).digest("hex");
@@ -13,7 +14,7 @@ export async function imageAnalysis(bytes: Buffer) {
     metadata.format !== "jpeg" ||
     !metadata.width ||
     !metadata.height ||
-    Math.min(metadata.width, metadata.height) < 320
+    Math.min(metadata.width, metadata.height) < MIN_PHOTO_SHORT_EDGE
   )
     throw new Error("Invalid dimensions");
   const pixels = await image
