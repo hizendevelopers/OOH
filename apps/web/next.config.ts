@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 const config: NextConfig = {
   transpilePackages: ["@ibvs/domain"],
-  serverExternalPackages: ["@electric-sql/pglite", "pg"],
+  serverExternalPackages: ["@electric-sql/pglite", "pg", "heic-decode", "libheif-js"],
   async headers() {
     return [
       {
