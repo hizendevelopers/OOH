@@ -11,9 +11,9 @@ import {
   submitInspection,
   inspectionStatus,
   inspectionHistory,
-  evidenceAccess,
   submissions,
 } from "@/server/inspections";
+import { evidenceOriginal, evidencePreview } from "@/server/evidence-media";
 import {
   inspectionInput,
   CHUNK_SIZE,
@@ -73,16 +73,19 @@ async function handle(request: Request) {
       if (segments.length === 1) return json(await inspectionStatus(actor, id));
       if (segments.length === 3 && segments[1] === "media") {
         const kind = z.enum(allPhotoKinds).parse(segments[2]);
-        const bytes = await evidenceAccess(actor, id, kind);
-        return new Response(new Uint8Array(bytes), {
-          headers: {
-            "Content-Type": "image/jpeg",
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'none'; sandbox",
-            "Content-Disposition": `inline; filename="${kind}.jpg"`,
-          },
-        });
+        // ?variant=preview asks for something every browser can draw (a JPEG drawn from a HEIC/HEIF
+        // original); the default is the original, unchanged. ?download=1 sends the original as a file.
+        const query = new URL(request.url).searchParams;
+        const variant = z
+          .enum(["original", "preview"])
+          .parse(query.get("variant") ?? "original");
+        const file =
+          variant === "preview"
+            ? await evidencePreview(actor, id, kind)
+            : await evidenceOriginal(actor, id, kind, {
+                download: query.get("download") === "1",
+              });
+        return new Response(new Uint8Array(file.bytes), { headers: file.headers });
       }
     }
     if (request.method === "POST" || request.method === "PUT") {
