@@ -354,3 +354,54 @@ it("keeps step-up history append-only", async () => {
   await expect(db.query("UPDATE mfa_step_ups SET verified_at=now()")).rejects.toThrow(/Immutable/);
   await expect(db.query("DELETE FROM mfa_step_up_attempts")).rejects.toThrow(/Immutable/);
 });
+
+// Over HTTP, as a browser would call them.
+async function authHttp(browser: Browser, path: string, body: unknown) {
+  const response = await auth.handler(
+    new Request(`${origin}/api/auth${path}`, {
+      method: "POST",
+      headers: browser.headers({ origin, "content-type": "application/json" }),
+      body: JSON.stringify(body),
+    }),
+  );
+  browser.absorb(response.headers);
+  return { status: response.status, body: (await response.json().catch(() => null)) as Record<string, unknown> | null };
+}
+
+it("closes the plugin's in-session code check over HTTP once enrolled, so it cannot be used to guess codes", async () => {
+  const browser = await signIn("step-admin@qa.invalid");
+  expect(await authHttp(browser, "/two-factor/verify-totp", { code: await totp() })).toMatchObject({
+    status: 403,
+    body: { message: expect.stringContaining("step-up") },
+  });
+  expect((await authHttp(browser, "/two-factor/verify-backup-code", { code: backupCodes[1] })).status).toBe(403);
+  // The backup code was not consumed by the refused request: it still works for a step-up.
+  advance(16 * MINUTE);
+  expect((await postStepUp(browser, { method: "backup_code", code: backupCodes[1] })).status).toBe(200);
+});
+
+it("still lets the sign-in second step and a first enrollment use those endpoints over HTTP", async () => {
+  // Sign-in: password, then the authenticator code, with no session in between.
+  advance(MINUTE);
+  const browser = new Browser();
+  const first = await authHttp(browser, "/sign-in/email", { email: "step-admin@qa.invalid", password });
+  expect(first).toMatchObject({ status: 200, body: { twoFactorRedirect: true } });
+  const second = await authHttp(browser, "/two-factor/verify-totp", { code: await totp(), trustDevice: false });
+  expect(second.status).toBe(200);
+  browser.use();
+  expect((await currentActor()).role).toBe("admin");
+  // Enrollment of a new administrator: the authenticator is not verified yet, so the in-session check is allowed.
+  await provision({ name: "Second Admin", email: "step-admin-2@qa.invalid", password, role: "admin", organizationId: org });
+  const enrolling = new Browser();
+  expect((await authHttp(enrolling, "/sign-in/email", { email: "step-admin-2@qa.invalid", password })).status).toBe(200);
+  const enabled = await authHttp(enrolling, "/two-factor/enable", { password });
+  expect(enabled.status).toBe(200);
+  const secondSecret = base32Decode(new URL(enabled.body!.totpURI as string).searchParams.get("secret")!);
+  const code = (await auth.api.generateTOTP({ body: { secret: secondSecret } })).code;
+  expect((await authHttp(enrolling, "/two-factor/verify-totp", { code, trustDevice: false })).status).toBe(200);
+  const [row] = await (await getDb()).query<{ verified: boolean }>(
+    'SELECT t.verified FROM "twoFactor" t JOIN "user" u ON u.id=t."userId" WHERE u.email=$1',
+    ["step-admin-2@qa.invalid"],
+  );
+  expect(row.verified).toBe(true);
+});
