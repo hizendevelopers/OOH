@@ -1,4 +1,4 @@
-import { purposeForMethod, requireAccess } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody, purposeForMethod, requireAccess } from "@/server/mfa-gate";
 import { z } from "zod";
 import { currentActor } from "@/server/access";
 import { getDb } from "@/server/db";
@@ -71,6 +71,7 @@ async function handle(request: Request) {
     }
     return json(await authorizeLocationException(actor, input), 201);
   } catch (error) {
+    if (error instanceof MfaError) return json(mfaErrorBody(error), error.status);
     if (error instanceof ApiError)
       return json({ error: error.message }, error.status);
     if (error instanceof z.ZodError)

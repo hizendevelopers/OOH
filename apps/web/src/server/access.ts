@@ -15,6 +15,27 @@ export function signInRequired() {
   );
 }
 
+// The newest step-up recorded for this user and this exact session (migration 020). If the code is deployed
+// before migration 020 is applied, the table does not exist yet: that is treated as "no step-up", so the window
+// is measured from the sign-in alone (fails closed) instead of every request failing. Any other error is raised.
+const UNDEFINED_TABLE = "42P01";
+async function lastStepUp(
+  db: Awaited<ReturnType<typeof getDb>>,
+  userId: string,
+  sessionId: string,
+): Promise<Date | string | null> {
+  try {
+    const rows = await db.query<{ step_up_at: Date | string | null }>(
+      "SELECT max(verified_at) AS step_up_at FROM mfa_step_ups WHERE user_id = $1 AND session_id = $2",
+      [userId, sessionId],
+    );
+    return rows?.[0]?.step_up_at ?? null;
+  } catch (error) {
+    if ((error as { code?: unknown })?.code === UNDEFINED_TABLE) return null;
+    throw error;
+  }
+}
+
 // Every value here is read from the database or the authenticated session on the server.
 // Client-supplied flags and claims are never used.
 export async function currentActor(): Promise<ServerActor> {
@@ -46,6 +67,7 @@ export async function currentActor(): Promise<ServerActor> {
     [result.user.id],
   );
   if (!member) throw new ApiError(403, "No active organization membership");
+  const sessionId = typeof result.session.id === "string" && result.session.id ? result.session.id : undefined;
   const [security] = await db.query<{ enabled: boolean | null; verified_at: Date | string | null }>(
     `SELECT u."twoFactorEnabled" AS enabled,
        (SELECT max(t."verifiedAt") FROM "twoFactor" t WHERE t."userId" = u.id AND t.verified) AS verified_at
@@ -54,6 +76,9 @@ export async function currentActor(): Promise<ServerActor> {
   );
   const verifiedAt = security?.verified_at ? new Date(security.verified_at).getTime() : null;
   const createdAt = result.session.createdAt ? new Date(result.session.createdAt).getTime() : null;
+  // Only administrators have a sensitive-change window to step up.
+  const stepUp = member.role === "admin" && sessionId ? await lastStepUp(db, result.user.id, sessionId) : null;
+  const stepUpAt = stepUp ? new Date(stepUp).getTime() : null;
   return {
     id: result.user.id,
     organizationId: member.organization_id,
@@ -64,6 +89,8 @@ export async function currentActor(): Promise<ServerActor> {
       enrolled: security?.enabled === true,
       verifiedAt: verifiedAt !== null && Number.isFinite(verifiedAt) ? verifiedAt : null,
       sessionCreatedAt: createdAt !== null && Number.isFinite(createdAt) ? createdAt : null,
+      ...(sessionId ? { sessionId } : {}),
+      ...(stepUpAt !== null && Number.isFinite(stepUpAt) ? { stepUpAt } : {}),
     },
   };
 }

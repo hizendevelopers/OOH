@@ -5,6 +5,7 @@ import { ArrowUpRight, Camera } from "lucide-react";
 import type { Submission } from "@/server/inspections";
 import { cityName } from "@ibvs/domain";
 import { localizeError } from "@/lib/server-messages";
+import { EvidenceImage, evidencePreviewUrl } from "@/components/evidence-image";
 
 const kindLabel: Record<string, [string, string]> = {
   front: ["Front", "أمامية"],
@@ -106,15 +107,17 @@ export function Submissions({ ar }: { ar: boolean }) {
                 {row.kinds.map((kind) => (
                   <a
                     key={kind}
-                    href={`/api/inspections/${row.id}/media/${kind}`}
+                    href={evidencePreviewUrl(row.id, kind)}
                     target="_blank"
                     rel="noopener"
                     title={(kindLabel[kind] || [kind, kind])[ar ? 1 : 0]}
                   >
-                    {/* Private, same-origin photo bytes; next/image would try to optimise them. */}
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={`/api/inspections/${row.id}/media/${kind}`}
+                    {/* The display preview, so HEIC originals draw in every browser. */}
+                    <EvidenceImage
+                      inspectionId={row.id}
+                      kind={kind}
+                      ar={ar}
+                      downloadLink={false}
                       alt={t(`${(kindLabel[kind] || [kind])[0]} photo of ${row.code}`, `صورة ${(kindLabel[kind] || [kind, kind])[1]} للموقع ${row.code}`)}
                       loading="lazy"
                     />

@@ -35,6 +35,8 @@ import {
   type RiskReport,
 } from "../../../../packages/domain/src/risk";
 import EvidenceMap from "./map";
+import { useStepUpPrompt } from "@/components/step-up-dialog";
+import { EvidenceOriginalLink, evidencePreviewUrl } from "@/components/evidence-image";
 
 // Arabic names for the evidence and audit codes the server sends. English mode shows the code as before.
 const photoKindAr: Record<string, string> = {
@@ -116,7 +118,8 @@ async function api<T>(path: string, data?: unknown): Promise<T> {
     cache: "no-store",
   });
   const value = await r.json();
-  if (!r.ok) throw new Error(value.error || "Review service unavailable");
+  // action says re-entering an authenticator code (step-up) clears the refusal; the server applied nothing.
+  if (!r.ok) throw Object.assign(new Error(value.error || "Review service unavailable"), { action: value.action });
   return value;
 }
 const states: Record<string, [string, string]> = {
@@ -173,6 +176,7 @@ export default function ReviewWorkspace({ actor }: { actor: Actor }) {
   const ar = locale === "ar",
     t = (en: string, arabic: string) => (ar ? arabic : en),
     label = (state: string) => states[state]?.[ar ? 1 : 0] || state;
+  const { requestStepUp, stepUpDialog } = useStepUpPrompt(locale);
   useEffect(() => {
     setLocale(localStorage.getItem("ibvs-locale") === "ar" ? "ar" : "en");
     setDark(localStorage.getItem("ibvs-theme") === "dark");
@@ -314,7 +318,15 @@ export default function ReviewWorkspace({ actor }: { actor: Actor }) {
     setError("");
     setNotice("");
     try {
-      await api(path, { ...payload, operationId: operation.current.id });
+      const body = { ...payload, operationId: operation.current.id };
+      try {
+        await api(path, body);
+      } catch (e) {
+        // The sensitive window passed: ask for a current authenticator code, then retry once with the same
+        // operation id. Cancelling leaves the refusal message on screen.
+        if ((e as { action?: string }).action !== "mfa_step_up_required" || !(await requestStepUp())) throw e;
+        await api(path, body);
+      }
       operation.current = null;
       if (selected) {
         const d = await api<ReviewDetail>("/" + selected);
@@ -350,6 +362,7 @@ export default function ReviewWorkspace({ actor }: { actor: Actor }) {
   };
   return (
     <div className="review-app">
+      {stepUpDialog}
       <a className="skip-link" href="#review-main">
         {t("Skip to review", "انتقل إلى المراجعة")}
       </a>
@@ -729,7 +742,7 @@ export default function ReviewWorkspace({ actor }: { actor: Actor }) {
                                 }}
                               >
                                 <Image
-                                  src={`/api/inspections/${detail.inspection.id}/media/${kind}?retry=${photoRetry}`}
+                                  src={evidencePreviewUrl(detail.inspection.id, kind, photoRetry)}
                                   onError={() =>
                                     setPhotoErrors((previous) =>
                                       previous.includes(kind)
@@ -781,6 +794,11 @@ export default function ReviewWorkspace({ actor }: { actor: Actor }) {
                                     >
                                       {t("Retry photo", "إعادة تحميل الصورة")}
                                     </button>
+                                    <EvidenceOriginalLink
+                                      inspectionId={detail.inspection.id}
+                                      kind={kind}
+                                      ar={ar}
+                                    />
                                   </div>
                                 )}
                                 <strong>
@@ -1498,7 +1516,7 @@ export default function ReviewWorkspace({ actor }: { actor: Actor }) {
         {selected && (
           <Image
             unoptimized
-            src={`/api/inspections/${selected}/media/${zoom}?retry=${photoRetry}`}
+            src={evidencePreviewUrl(selected, zoom, photoRetry)}
             onError={() =>
               setPhotoErrors((previous) =>
                 previous.includes(zoom) ? previous : [...previous, zoom],

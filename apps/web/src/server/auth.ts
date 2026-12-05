@@ -1,5 +1,6 @@
 import { betterAuth } from "better-auth";
 import { twoFactor } from "better-auth/plugins";
+import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { authDatabase } from "./db";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
@@ -32,6 +33,23 @@ async function secret() {
     }
   }
 }
+// With a signed-in session, the plugin's verify endpoints only check a code: no lockout and no record. Once the
+// authenticator is enrolled, that would let a stolen session cookie guess codes there and spend a correct one on
+// the rate-limited, locked-out step-up route (/api/security/step-up). So over HTTP, those endpoints serve only
+// the sign-in second step (no session yet) and finishing enrollment (authenticator not yet verified). The
+// step-up route itself calls them from the server, without a request, and has its own limits.
+const SESSION_CODE_PATHS = new Set(["/two-factor/verify-totp", "/two-factor/verify-backup-code"]);
+const inSessionCodeCheckGuard = createAuthMiddleware(async (ctx) => {
+  if (!ctx.request || !SESSION_CODE_PATHS.has(ctx.path)) return;
+  const session = await getSessionFromCtx(ctx);
+  if (!session) return;
+  const enrolled = await ctx.context.adapter.findOne<{ verified: boolean | null }>({
+    model: "twoFactor",
+    where: [{ field: "userId", value: session.user.id }],
+  });
+  if (enrolled && enrolled.verified !== false)
+    throw new APIError("FORBIDDEN", { message: "Confirm your code with the step-up check while signed in." });
+});
 export async function createAuth(provision = false) {
   const env = environment();
   return betterAuth({
@@ -51,6 +69,7 @@ export async function createAuth(provision = false) {
         skipVerificationOnEnable: false,
       }),
     ],
+    hooks: { before: inSessionCodeCheckGuard },
     session: { expiresIn: 60 * 60 * 12, updateAge: 60 * 30 },
     rateLimit: {
       enabled: true,

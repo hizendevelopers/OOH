@@ -34,6 +34,7 @@ import {
 import type { Actor, Preview } from "@ibvs/domain";
 import { matchesFilter, localeDirection } from "@ibvs/domain";
 import type { Face, Assignment } from "@/server/service";
+import type { AssignmentPage, AssignmentSummary } from "@/server/assignment-list";
 import { LocationEditor } from "./location-editor";
 import { LocationMap } from "./location-map";
 import { WorkerManagement } from "./worker-management";
@@ -42,6 +43,25 @@ import { Submissions } from "./submissions";
 import { LocationFlags, cityCounts, needsLocationAttention } from "./city-tabs";
 import { cityLine, cityName as cityLabel } from "@ibvs/domain";
 import { localizeError } from "@/lib/server-messages";
+import { useStepUpPrompt } from "./step-up-dialog";
+import {
+  createBulkOperation,
+  discardBulkOperation,
+  listUnfinishedOperations,
+  loadBulkOperation,
+  runBulkOperation,
+  type BulkProgress,
+  type BulkState,
+  type BulkSummary,
+} from "./bulk-runner";
+import {
+  assignOperation,
+  moveCityOperation,
+  moveCityTotals,
+  type AssignParams,
+  type MoveCityParams,
+  type MoveCityResult,
+} from "./bulk-operations";
 type Tab = "overview" | "inventory" | "assignments" | "submissions" | "workers" | "audit";
 type Summary = {
   faces: number;
@@ -167,7 +187,13 @@ const words = {
     back: "العودة للمهام",
   },
 };
-async function api<T>(url: string, body?: unknown): Promise<T> {
+// Visits fetched per request on the administrator's visit list (the server allows up to 500).
+const TASK_PAGE_SIZE = 100;
+// Set by the workspace while it is mounted. When a change is refused only because the administrator's
+// 15-minute second-factor window has passed, the server applied nothing, so after a successful step-up
+// (a fresh authenticator code, no sign-out) the same request is sent once more.
+let stepUpHandler: (() => Promise<boolean>) | null = null;
+async function api<T>(url: string, body?: unknown, retried = false): Promise<T> {
   const r = await fetch("/api/" + url, {
     cache: "no-store",
     ...(body
@@ -183,6 +209,16 @@ async function api<T>(url: string, body?: unknown): Promise<T> {
     throw new Error("Session expired");
   }
   const data = await r.json();
+  if (
+    !r.ok &&
+    r.status === 403 &&
+    data.action === "mfa_step_up_required" &&
+    body &&
+    !retried &&
+    stepUpHandler &&
+    (await stepUpHandler())
+  )
+    return api<T>(url, body, true);
   if (!r.ok) throw new Error(data.error || "Request failed");
   return data as T;
 }
@@ -272,6 +308,11 @@ export default function Workspace({
     [offline, setOffline] = useState(false);
   const [faces, setFaces] = useState<Face[]>([]),
     [tasks, setTasks] = useState<Assignment[]>([]),
+    // Visits are loaded a page at a time; the counts come from a separate summary.
+    [taskCursor, setTaskCursor] = useState<string | null>(null),
+    [taskTotal, setTaskTotal] = useState<number | null>(null),
+    [taskSummary, setTaskSummary] = useState<AssignmentSummary | null>(null),
+    [tasksBusy, setTasksBusy] = useState(false),
     [summary, setSummary] = useState<Summary | null>(null),
     [events, setEvents] = useState<Event[]>([]),
     [workers, setWorkers] = useState<
@@ -311,6 +352,72 @@ export default function Workspace({
     [formError, setFormError] = useState("");
   const t = words[locale];
   const isAr = locale === "ar";
+  // Re-verifies the administrator's second factor without signing out (IBVS-007).
+  const { requestStepUp, stepUpDialog } = useStepUpPrompt(locale);
+  useEffect(() => {
+    stepUpHandler = requestStepUp;
+    return () => {
+      if (stepUpHandler === requestStepUp) stepUpHandler = null;
+    };
+  }, [requestStepUp]);
+  // Long bulk changes left unfinished in this tab (paused for a code, connection lost, or page reloaded).
+  const [unfinished, setUnfinished] = useState<BulkState[]>([]);
+  const refreshUnfinished = useCallback(() => {
+    setUnfinished(listUnfinishedOperations(sessionStorage, actor.id));
+  }, [actor.id]);
+  useEffect(() => {
+    refreshUnfinished();
+  }, [refreshUnfinished]);
+  function bulkMessage(s: BulkSummary): string {
+    const done = s.appliedItems + s.alreadyAppliedItems;
+    const parts = [isAr ? `اكتمل ${done} من ${s.totalItems}` : `${done} of ${s.totalItems} done`];
+    if (s.conflicts.length)
+      parts.push(
+        isAr
+          ? `${s.conflicts.length} لم تُطبّق (مكلّفة لموظف آخر أو غير موجودة)`
+          : `${s.conflicts.length} could not be applied (held by another worker or not found)`,
+      );
+    if (s.failure) parts.push(localizeError(s.failure.message, isAr));
+    if (s.status === "paused") parts.push(isAr ? "متوقف مؤقتاً — يمكنك المتابعة" : "Paused — you can resume");
+    if (s.status === "interrupted")
+      parts.push(isAr ? "انقطع الاتصال — المتابعة تتحقق أولاً مما طُبّق" : "Connection lost — resuming checks what was applied first");
+    return parts.join(" · ");
+  }
+  function runAssign(state: BulkState<AssignParams>, onProgress?: (p: BulkProgress) => void) {
+    const op = assignOperation();
+    return runBulkOperation(state, { storage: sessionStorage, send: op.send, reconcile: op.reconcile, onStepUpRequired: requestStepUp, onProgress });
+  }
+  function runMoveCity(state: BulkState<MoveCityParams, MoveCityResult>, onProgress?: (p: BulkProgress) => void) {
+    const op = moveCityOperation();
+    return runBulkOperation(state, { storage: sessionStorage, send: op.send, reconcile: op.reconcile, onStepUpRequired: requestStepUp, onProgress });
+  }
+  // Ends a run: a finished one shows its result; anything else keeps its saved progress for Resume.
+  async function finishBulk(s: BulkSummary, success: () => void) {
+    refreshUnfinished();
+    if (s.status === "completed" && !s.conflicts.length) success();
+    else setFormError(bulkMessage(s));
+    await load();
+  }
+  async function resumeBulk(id: string) {
+    const state = loadBulkOperation(sessionStorage, id);
+    if (!state) return refreshUnfinished();
+    setBusy(true);
+    setFormError("");
+    setError("");
+    try {
+      const s =
+        state.kind === "move-city"
+          ? await runMoveCity(state as BulkState<MoveCityParams, MoveCityResult>)
+          : await runAssign(state as BulkState<AssignParams>);
+      refreshUnfinished();
+      setToast(bulkMessage(s));
+      await load();
+    } catch (e) {
+      setError(localizeError((e as Error).message, isAr));
+    } finally {
+      setBusy(false);
+    }
+  }
   const metre = isAr ? "م" : "m";
   useEffect(() => {
     const saved = localStorage.getItem("ibvs-locale");
@@ -330,19 +437,37 @@ export default function Workspace({
     document.documentElement.dir = localeDirection(locale);
     document.documentElement.dataset.theme = dark ? "dark" : "light";
   }, [locale, dark]);
+  // Server-side filters of the visit list (city and search box), and a counter that drops stale responses.
+  const taskQuery = useRef({ city: "", q: "" });
+  const taskRequest = useRef(0);
+  const fetchTasks = useCallback((cursor?: string | null) => {
+    const params = new URLSearchParams({ paged: "true", limit: String(TASK_PAGE_SIZE) });
+    if (taskQuery.current.city) params.set("city", taskQuery.current.city);
+    if (taskQuery.current.q) params.set("q", taskQuery.current.q);
+    if (cursor) params.set("cursor", cursor);
+    return api<AssignmentPage>("assignments?" + params.toString());
+  }, []);
+  const showTasks = useCallback((page: AssignmentPage) => {
+    setTasks(page.items);
+    setTaskCursor(page.nextCursor);
+    setTaskTotal(page.total);
+  }, []);
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
+    const request = ++taskRequest.current;
     try {
-      const [f, a, s, e, w] = await Promise.all([
+      const [f, a, c, s, e, w] = await Promise.all([
         api<Face[]>("inventory"),
-        api<Assignment[]>("assignments"),
+        fetchTasks(),
+        api<AssignmentSummary>("assignments/summary"),
         api<Summary>("overview"),
         api<Event[]>("audit"),
         api<{ id: string; name: string; email: string }[]>("workers"),
       ]);
       setFaces(f);
-      setTasks(a);
+      if (request === taskRequest.current) showTasks(a);
+      setTaskSummary(c);
       setSummary(s);
       setEvents(e);
       setWorkers(w);
@@ -351,10 +476,78 @@ export default function Workspace({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [fetchTasks, showTasks]);
   useEffect(() => {
     void load();
   }, [load]);
+  // On the visits tab, the city and the search box filter on the server, so every matching visit can be reached.
+  useEffect(() => {
+    if (tab !== "assignments") return;
+    const next = { city, q: search.trim() };
+    if (next.city === taskQuery.current.city && next.q === taskQuery.current.q) return;
+    const timer = setTimeout(
+      async () => {
+        taskQuery.current = next;
+        const request = ++taskRequest.current;
+        setTasksBusy(true);
+        try {
+          const page = await fetchTasks();
+          if (request === taskRequest.current) showTasks(page);
+        } catch (e) {
+          if (request === taskRequest.current) setToast(localizeError((e as Error).message, locale === "ar"));
+        } finally {
+          setTasksBusy(false);
+        }
+      },
+      next.q === taskQuery.current.q ? 0 : 300,
+    );
+    return () => clearTimeout(timer);
+  }, [tab, city, search, fetchTasks, showTasks, locale]);
+  async function loadMoreTasks() {
+    if (!taskCursor || tasksBusy) return;
+    const request = taskRequest.current;
+    setTasksBusy(true);
+    try {
+      const page = await fetchTasks(taskCursor);
+      if (request !== taskRequest.current) return;
+      setTasks((current) => {
+        const seen = new Set(current.map((t) => t.assignment_id));
+        return [...current, ...page.items.filter((t) => !seen.has(t.assignment_id))];
+      });
+      setTaskCursor(page.nextCursor);
+    } catch (e) {
+      setToast(localizeError((e as Error).message, isAr));
+    } finally {
+      setTasksBusy(false);
+    }
+  }
+  // "Move city visits" needs every open visit in the city, not just the loaded page: ids only, from the server.
+  const [cityMovable, setCityMovable] = useState<{ assignment_id: string }[]>([]);
+  // Set when the city holds more open visits than the server lists at once: a move would then miss some.
+  const [cityMovableTruncated, setCityMovableTruncated] = useState(false);
+  useEffect(() => {
+    if (tab !== "assignments" || !city) {
+      setCityMovable([]);
+      setCityMovableTruncated(false);
+      return;
+    }
+    let active = true;
+    api<{ ids: string[]; truncated?: boolean }>("assignments/open-ids?" + new URLSearchParams({ city }).toString())
+      .then((r) => {
+        if (!active) return;
+        setCityMovable(r.ids.map((assignment_id) => ({ assignment_id })));
+        setCityMovableTruncated(r.truncated === true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setCityMovable([]);
+        setCityMovableTruncated(false);
+      });
+    return () => {
+      active = false;
+    };
+    // The summary is refreshed after every change, so the list of movable visits follows it.
+  }, [tab, city, taskSummary]);
   // Arabic site names: when the administrator opens the dashboard, untranslated names are translated in the
   // background, one batch at a time, and the lists are refreshed afterwards. Runs once per page load.
   const [siteNames, setSiteNames] = useState<{
@@ -389,9 +582,10 @@ export default function Workspace({
           if (active) setSiteNames({ ...status, running: result.remaining > 0 });
         }
         if (active && translated) {
-          const [f, a] = await Promise.all([api<Face[]>("inventory"), api<Assignment[]>("assignments")]);
+          const request = ++taskRequest.current;
+          const [f, a] = await Promise.all([api<Face[]>("inventory"), fetchTasks()]);
           setFaces(f);
-          setTasks(a);
+          if (request === taskRequest.current) showTasks(a);
         }
       } catch (e) {
         // Translation is best effort, but the reason must be visible: otherwise the footer only
@@ -403,7 +597,7 @@ export default function Workspace({
     return () => {
       active = false;
     };
-  }, [actor.role, loading]);
+  }, [actor.role, loading, fetchTasks, showTasks]);
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(""), 6000);
@@ -467,49 +661,50 @@ export default function Workspace({
     setBusy(true);
     setFormError("");
     const data = new FormData(e.currentTarget);
-    // A whole city can hold more sites than one request accepts, so send them in batches.
-    const batchSize = 200;
-    let done = 0;
+    // A whole city can hold more sites than one request accepts, so the runner sends batches of 200. It saves its
+    // progress, asks for an authenticator code if the 15-minute window passes mid-run, and never resends a batch
+    // the server already applied.
     try {
-      for (let start = 0; start < selected.length; start += batchSize) {
-        if (selected.length > batchSize)
-          setAssignProgress(
-            locale === "ar"
-              ? `جارٍ التكليف: ${done} من ${selected.length}`
-              : `Assigning ${done} of ${selected.length}…`,
-          );
-        const batch = selected.slice(start, start + batchSize);
-        await api("assignments", {
-          faceIds: batch,
-          workerId: data.get("worker"),
-          dueDate: data.get("due"),
-        });
-        done += batch.length;
-      }
-      setModal(null);
-      setSelected([]);
-      setAssignCity(null);
-      setToast(
-        locale === "ar"
-          ? `تم إنشاء ${done} مهمة`
-          : `${done} ${done === 1 ? "assignment" : "assignments"} created`,
+      const state = createBulkOperation<AssignParams>(sessionStorage, {
+        kind: "assign",
+        userId: actor.id,
+        params: { workerId: String(data.get("worker")), dueDate: String(data.get("due")) },
+        items: selected,
+        batchSize: assignOperation().batchSize,
+      });
+      const s = await runAssign(state, (p) =>
+        setAssignProgress(
+          p.phase === "waiting_for_step_up"
+            ? isAr
+              ? "بانتظار رمز المصادقة…"
+              : "Waiting for your authenticator code…"
+            : isAr
+              ? `جارٍ التكليف: ${p.completedItems} من ${p.totalItems}`
+              : `Assigning ${p.completedItems} of ${p.totalItems}…`,
+        ),
       );
-      navigate("assignments");
-      await load();
+      const done = s.appliedItems + s.alreadyAppliedItems;
+      await finishBulk(s, () => {
+        setModal(null);
+        setSelected([]);
+        setAssignCity(null);
+        setToast(
+          locale === "ar"
+            ? `تم إنشاء ${done} مهمة`
+            : `${done} ${done === 1 ? "assignment" : "assignments"} created`,
+        );
+        navigate("assignments");
+      });
+      // Finished with conflicts: nothing is left to send (the message lists what could not be applied).
+      // Paused, stopped or interrupted: the saved run continues from the Resume notice, not a new submit.
+      if (s.status === "completed" && s.conflicts.length) setSelected([]);
+      if (s.status !== "completed") {
+        setModal(null);
+        setSelected([]);
+        setToast(bulkMessage(s));
+      }
     } catch (e) {
-      const message = (e as Error).message;
-      setFormError(
-        done
-          ? locale === "ar"
-            ? `تم تكليف ${done} من ${selected.length} قبل الخطأ: ${localizeError(message, true)}`
-            : `${done} of ${selected.length} were assigned before this error: ${message}`
-          : localizeError(message, isAr),
-      );
-      if (done) {
-        // Keep only the sites that are still unassigned, so retrying does not repeat the first batches.
-        setSelected(selected.slice(done));
-        await load();
-      }
+      setFormError(localizeError((e as Error).message, isAr));
     } finally {
       setAssignProgress("");
       setBusy(false);
@@ -532,10 +727,6 @@ export default function Workspace({
           (locationKind === "test" ? f.is_test : !f.is_test)),
     );
   const cityUnassigned = city ? unassignedIn(city) : [];
-  // Visits in the chosen city that nobody has started yet, so they can still change hands.
-  const cityMovable = city
-    ? tasks.filter((t) => t.city === city && ["assigned", "resurvey_requested"].includes(t.status))
-    : [];
   // Opens the assign form with every unassigned site in one city; shared by the toolbar and the city rows.
   const assignWholeCity = (name: string) => {
     setSelected(unassignedIn(name).map((f) => f.id));
@@ -567,11 +758,14 @@ export default function Workspace({
     },
     { id: "audit" as Tab, icon: ScrollText, label: t.audit },
   ];
-  const openCount = tasks.filter((a) =>
-    ["assigned", "resurvey_requested"].includes(a.status),
-  ).length;
+  // Open visits across the organization, counted on the server rather than from the loaded page.
+  const openCount = taskSummary?.open ?? 0;
+  const taskCities = taskSummary
+    ? taskSummary.cities.map((c) => ({ city: c.city, count: c.total, attention: 0 }))
+    : cityCounts(tasks);
   return (
     <div className="app-shell">
+      {stepUpDialog}
       <a href="#main" className="skip-link">
         {isAr ? "انتقل إلى المحتوى" : "Skip to content"}
       </a>
@@ -688,6 +882,36 @@ export default function Workspace({
               {t.offline}
             </div>
           )}
+          {unfinished.map((op) => {
+            const done = op.status.filter((b) => b === "done").length;
+            return (
+              <div key={op.id} className="notice warning" role="status">
+                <TriangleAlert size={18} />
+                <span>
+                  {op.kind === "move-city"
+                    ? isAr
+                      ? `نقل زيارات مدينة لم يكتمل (${done} من ${op.batches.length} دفعات).`
+                      : `Moving city visits did not finish (${done} of ${op.batches.length} batches).`
+                    : isAr
+                      ? `تكليف المواقع لم يكتمل (${done} من ${op.batches.length} دفعات).`
+                      : `Assigning sites did not finish (${done} of ${op.batches.length} batches).`}
+                </span>
+                <button className="secondary" disabled={busy} onClick={() => void resumeBulk(op.id)}>
+                  {isAr ? "متابعة" : "Resume"}
+                </button>
+                <button
+                  className="text-button"
+                  disabled={busy}
+                  onClick={() => {
+                    discardBulkOperation(sessionStorage, op.id);
+                    refreshUnfinished();
+                  }}
+                >
+                  {isAr ? "تجاهل" : "Discard"}
+                </button>
+              </div>
+            );
+          })}
           {actor.organizationId === "demo-iraq" && (
             <div className="demo-label">
               <Radio size={13} />
@@ -998,11 +1222,11 @@ export default function Workspace({
                     >
                       <option value="">
                         {locale === "ar" ? "كل المدن" : "All cities"} (
-                        {(tab === "inventory" ? faces : tasks).length})
+                        {tab === "inventory" ? faces.length : (taskSummary?.total ?? tasks.length)})
                       </option>
-                      {cityCounts(
-                        tab === "inventory" ? faces : tasks,
-                        tab === "inventory" ? (f) => needsLocationAttention(f) : () => false,
+                      {(tab === "inventory"
+                        ? cityCounts(faces, (f) => needsLocationAttention(f))
+                        : taskCities
                       ).map((c) => (
                         <option key={c.city} value={c.city}>
                           {cityLabel(c.city, isAr)} ({c.count}
@@ -1360,8 +1584,20 @@ export default function Workspace({
                       {tab === "inventory"
                         ? filteredFaces.length
                         : filteredTasks.length}{" "}
-                      {locale === "ar" ? "سجلاً" : "records"}
+                      {tab === "assignments" && taskTotal !== null && taskTotal > filteredTasks.length
+                        ? locale === "ar"
+                          ? `من ${taskTotal} سجلاً`
+                          : `of ${taskTotal} records`
+                        : locale === "ar"
+                          ? "سجلاً"
+                          : "records"}
                     </span>
+                    {tab === "assignments" && taskCursor && (
+                      <button className="secondary" disabled={tasksBusy} onClick={() => void loadMoreTasks()}>
+                        {tasksBusy ? <LoaderCircle className="spin" size={16} /> : null}
+                        {locale === "ar" ? "عرض المزيد" : "Load more"}
+                      </button>
+                    )}
                     {tab === "inventory" && siteNames && siteNames.remaining > 0 && (
                       <span role="status">
                         {!siteNames.configured
@@ -1770,21 +2006,23 @@ export default function Workspace({
           <form
             onSubmit={async (e) => {
               e.preventDefault();
+              // A partial list would move only some of the city's visits: refuse rather than move part of it.
+              if (cityMovableTruncated) return;
               setBusy(true);
               setFormError("");
               try {
-                // A whole city can hold more visits than one request accepts, so send them in batches.
-                let moved = 0;
-                let kept = 0;
-                const ids = cityMovable.map((t) => t.assignment_id);
-                for (let at = 0; at < ids.length; at += 200) {
-                  const result = await api<{ moved: number; kept: { assignmentId: string }[] }>(
-                    "assignments/move-city",
-                    { assignmentIds: ids.slice(at, at + 200), workerId: moveWorker },
-                  );
-                  moved += result.moved;
-                  kept += result.kept.length;
-                }
+                // A whole city can hold more visits than one request accepts, so the runner sends batches of 200,
+                // pausing for an authenticator code if the 15-minute window passes mid-run. Resending is safe here.
+                const state = createBulkOperation<MoveCityParams>(sessionStorage, {
+                  kind: "move-city",
+                  userId: actor.id,
+                  params: { workerId: moveWorker },
+                  items: cityMovable.map((t) => t.assignment_id),
+                  batchSize: moveCityOperation().batchSize,
+                });
+                const s = await runMoveCity(state as BulkState<MoveCityParams, MoveCityResult>);
+                const { moved, kept } = moveCityTotals(s.results, s.resultsReconciled);
+                await finishBulk(s, () => {
                 setMoveCityFrom(null);
                 setToast(
                   kept
@@ -1795,7 +2033,7 @@ export default function Workspace({
                       ? `نُقلت ${moved} زيارة.`
                       : `${moved} visits moved.`,
                 );
-                await load();
+                });
               } catch (error) {
                 setFormError(localizeError((error as Error).message, isAr));
               } finally {
@@ -1812,6 +2050,13 @@ export default function Workspace({
               <bdi>{cityLabel(moveCityFrom, isAr)}</bdi> · {cityMovable.length}{" "}
               {locale === "ar" ? "زيارة قابلة للنقل" : "visits that can move"}
             </p>
+            {cityMovableTruncated && (
+              <div className="notice warning" role="alert">
+                {locale === "ar"
+                  ? `في هذه المدينة أكثر من ${cityMovable.length} زيارة مفتوحة، وهو أقصى عدد يمكن نقله دفعة واحدة. لم يُنقل شيء. انقل الزيارات حسب الموظف أو واحدة تلو الأخرى، أو اطلب المساعدة من الدعم الفني.`
+                  : `This city has more than ${cityMovable.length} open visits, the most that can be moved at once. Nothing has been moved. Move visits by worker or one at a time, or ask support for help.`}
+              </div>
+            )}
             <label>
               {locale === "ar" ? "الموظف الجديد" : "New worker"}
               <select
@@ -1840,7 +2085,7 @@ export default function Workspace({
               <button className="secondary" type="button" disabled={busy} onClick={() => setMoveCityFrom(null)}>
                 {t.cancel}
               </button>
-              <button className="primary" type="submit" disabled={busy}>
+              <button className="primary" type="submit" disabled={busy || cityMovableTruncated}>
                 {busy ? <LoaderCircle className="spin" size={16} /> : null}
                 {locale === "ar" ? "نقل الزيارات" : "Move visits"}
               </button>
