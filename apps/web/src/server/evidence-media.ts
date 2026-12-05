@@ -29,14 +29,19 @@ const extension: Record<ImageFormat, string> = { jpeg: "jpg", heic: "heic", heif
 export const PREVIEW_MAX_SIDE = 2048;
 
 type Decoded = { width: number; height: number; data: Uint8ClampedArray };
-type HeicDecoder = (input: { buffer: Uint8Array }) => Promise<Decoded>;
+// heic-decode's `all`: every top-level image of the file with the size its container declares, read
+// without decoding any pixels; decode() then decodes that one image. dispose() frees them all.
+type HeicImage = { width: number; height: number; decode: () => Promise<Decoded> };
+type HeicImages = HeicImage[] & { dispose?: () => void };
+type HeicDecoder = { all: (input: { buffer: Uint8Array }) => Promise<HeicImages> };
 
 // HEVC-coded HEIC (every iPhone photo) cannot be decoded by the prebuilt sharp/libvips, which carries
 // libheif with only the AV1 codec. heic-decode (libheif compiled to WebAssembly, with libde265) decodes it
 // in-process; nothing leaves the server. It is loaded only when a preview needs it.
-const realHeicDecoder = async () => {
+const realHeicDecoder = async (): Promise<HeicDecoder> => {
   const mod = (await import("heic-decode")) as unknown as { default?: HeicDecoder } & HeicDecoder;
-  return (mod.default ?? mod) as HeicDecoder;
+  const decode = (mod.default ?? mod) as HeicDecoder;
+  return { all: (input) => decode.all(input) };
 };
 let loadHeicDecoder: () => Promise<HeicDecoder> = realHeicDecoder;
 
@@ -173,8 +178,32 @@ async function drawPreview(original: Buffer): Promise<Buffer> {
   } catch {
     // HEVC (no decoder in the prebuilt sharp): fall through to the WebAssembly decoder.
   }
-  const decode = await loadHeicDecoder();
-  const decoded = await decode({ buffer: new Uint8Array(original) });
+  // The WebAssembly decode is synchronous and cannot be interrupted, so every top-level image the
+  // decoder could pick is checked first, not only the primary one sharp reported: a file with a small
+  // primary and a huge other image is refused before anything is decoded. Only a checked image is
+  // decoded: the one matching the primary's size, else the first (heic-decode's own choice).
+  const decoder = await loadHeicDecoder();
+  let images: HeicImages;
+  try {
+    images = await decoder.all({ buffer: new Uint8Array(original) });
+  } catch {
+    throw new PreviewRefused("Image sizes could not be read");
+  }
+  let decoded: Decoded;
+  try {
+    if (!images.length) throw new PreviewRefused("No image in the file");
+    for (const image of images) {
+      if (!(image.width > 0 && image.height > 0)) throw new PreviewRefused("Image size could not be read");
+      if (image.width * image.height > PREVIEW_MAX_PIXELS)
+        throw new PreviewRefused(`Image too large: ${image.width}x${image.height}`);
+    }
+    const chosen = images.find((image) => image.width === width && image.height === height) ?? images[0];
+    decoded = await chosen.decode();
+    if (decoded.width !== chosen.width || decoded.height !== chosen.height)
+      throw new Error("Decoder returned a different image size");
+  } finally {
+    images.dispose?.();
+  }
   if (
     !decoded.width ||
     !decoded.height ||
