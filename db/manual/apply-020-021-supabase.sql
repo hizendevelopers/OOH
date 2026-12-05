@@ -3,8 +3,14 @@
 -- 018 is recorded before running. Deploy the application code that uses 020 only after this has run (the code
 -- tolerates a missing 020 by measuring the 15-minute window from sign-in alone, but step-up will not work).
 -- It adds two new append-only tables and one index, and changes no existing data. Migration 019 does not exist.
-SET search_path TO ibvs, public;
+-- One transaction: it either applies fully or not at all. If any statement fails, run ROLLBACK before anything else
+-- in the same editor session, then fix the cause and run the whole script again.
+-- Settings are SET LOCAL, so they end with the transaction and never leak into the session. lock_timeout stops the
+-- script (and rolls it back) instead of queueing behind a long transaction and blocking the application behind it.
 BEGIN;
+SET LOCAL search_path TO ibvs, public;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '2min';
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM ibvs.schema_migrations WHERE name = '018_site_name_translations.sql') THEN
     RAISE EXCEPTION 'Migration 018 is not recorded in ibvs.schema_migrations; stop and review';
@@ -24,7 +30,7 @@ CREATE TABLE ibvs.mfa_step_up_attempts (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX mfa_step_up_attempts_user_time ON ibvs.mfa_step_up_attempts(user_id, created_at DESC);
-CREATE TRIGGER mfa_step_up_attempts_immutable BEFORE UPDATE OR DELETE ON ibvs.mfa_step_up_attempts FOR EACH ROW EXECUTE FUNCTION deny_change();
+CREATE TRIGGER mfa_step_up_attempts_immutable BEFORE UPDATE OR DELETE ON ibvs.mfa_step_up_attempts FOR EACH ROW EXECUTE FUNCTION ibvs.deny_change();
 
 CREATE TABLE ibvs.mfa_step_ups (
   id text PRIMARY KEY,
@@ -38,7 +44,7 @@ CREATE TABLE ibvs.mfa_step_ups (
 );
 CREATE INDEX mfa_step_ups_session ON ibvs.mfa_step_ups(session_id, user_id, verified_at DESC);
 CREATE INDEX mfa_step_ups_user_time ON ibvs.mfa_step_ups(user_id, verified_at DESC);
-CREATE TRIGGER mfa_step_ups_immutable BEFORE UPDATE OR DELETE ON ibvs.mfa_step_ups FOR EACH ROW EXECUTE FUNCTION deny_change();
+CREATE TRIGGER mfa_step_ups_immutable BEFORE UPDATE OR DELETE ON ibvs.mfa_step_ups FOR EACH ROW EXECUTE FUNCTION ibvs.deny_change();
 
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ibvs_app') THEN
