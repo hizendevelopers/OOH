@@ -1,4 +1,4 @@
-import { purposeForMethod, requireAccess } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody, purposeForMethod, requireAccess } from "@/server/mfa-gate";
 import { z } from "zod";
 import { currentActor } from "@/server/access";
 import { ApiError } from "@/server/service";
@@ -30,6 +30,7 @@ export async function POST(request: Request) {
     }
     return json(await registerSite(actor, data), 201);
   } catch (e) {
+    if (e instanceof MfaError) return json(mfaErrorBody(e, requestId), e.status);
     if (e instanceof ApiError) return json({ error: e.message, requestId }, e.status);
     if (e instanceof z.ZodError) return json({ error: "Enter all site details, including a GPS reading of 50 m or better.", requestId }, 422);
     console.error(JSON.stringify({ requestId, category: "site_registration_failed" }));

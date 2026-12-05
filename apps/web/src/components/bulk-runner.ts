@@ -43,6 +43,9 @@ export type BulkState<P = unknown, R = unknown> = {
   alreadyApplied: string[][];
   conflicts: Conflict[][];
   failures: ({ status?: number; message: string } | null)[];
+  // Batches that were reconciled after an unknown outcome, so their result may describe a resend of work an
+  // earlier, unanswered send already did. Optional: operations saved before this field existed read as false.
+  reconciled?: boolean[];
 };
 
 export type BulkStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
@@ -70,6 +73,8 @@ export type BulkSummary<R = unknown> = {
   conflicts: Conflict[];
   failure: { batchIndex: number; status?: number; message: string } | null;
   results: R[];
+  // For each entry of results: true if that batch was reconciled after an unknown outcome and then resent.
+  resultsReconciled: boolean[];
   // Batches not finished, for the summary text.
   remainingBatches: number;
 };
@@ -131,6 +136,7 @@ export function createBulkOperation<P>(
     alreadyApplied: batches.map(() => []),
     conflicts: batches.map(() => []),
     failures: batches.map(() => null),
+    reconciled: batches.map(() => false),
   };
   save(storage, state);
   return state;
@@ -153,7 +159,8 @@ function isState(value: unknown): value is BulkState {
   const n = Array.isArray(s.batches) ? s.batches.length : -1;
   return (
     n > 0 &&
-    [s.pendingItems, s.status, s.results, s.alreadyApplied, s.conflicts, s.failures].every((list) => Array.isArray(list) && list.length === n)
+    [s.pendingItems, s.status, s.results, s.alreadyApplied, s.conflicts, s.failures].every((list) => Array.isArray(list) && list.length === n) &&
+    (s.reconciled === undefined || (Array.isArray(s.reconciled) && s.reconciled.length === n))
   );
 }
 
@@ -211,6 +218,7 @@ export function summarize<R>(state: BulkState<unknown, R>, status: BulkSummary<R
     conflicts: state.conflicts.flat(),
     failure: failedAt >= 0 ? { batchIndex: failedAt, ...state.failures[failedAt]! } : null,
     results: state.results.filter((r, i): r is R => state.status[i] === "done" && r !== null),
+    resultsReconciled: state.results.flatMap((r, i) => (state.status[i] === "done" && r !== null ? [state.reconciled?.[i] === true] : [])),
     remainingBatches: state.status.filter((s) => s !== "done").length,
   };
 }
@@ -272,6 +280,8 @@ async function drive<P, R>(state: BulkState<P, R>, options: BulkRunnerOptions<P,
           return summarize(state, "interrupted");
         }
         if (!applyReconciliation(state, i, found)) return summarize(state, "interrupted");
+        state.reconciled = state.reconciled ?? state.batches.map(() => false);
+        state.reconciled[i] = true;
         state.status[i] = state.pendingItems[i].length ? "pending" : "done";
         save(storage, state);
         if (state.status[i] === "done") break;

@@ -1,4 +1,4 @@
-import { purposeForMethod, requireAccess } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody, purposeForMethod, requireAccess } from "@/server/mfa-gate";
 import { z } from "zod";
 import { currentActor } from "@/server/access";
 import { ApiError } from "@/server/service";
@@ -148,6 +148,7 @@ async function handle(request: Request) {
     }
     throw new ApiError(404, "Endpoint not found");
   } catch (e) {
+    if (e instanceof MfaError) return json(mfaErrorBody(e, requestId), e.status);
     if (e instanceof ApiError)
       return json(
         e.details === undefined

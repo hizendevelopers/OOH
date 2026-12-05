@@ -1,4 +1,4 @@
-import { purposeForMethod, requireAccess } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody, purposeForMethod, requireAccess } from "@/server/mfa-gate";
 import { z } from "zod";
 import { currentActor } from "@/server/access";
 import { ApiError } from "@/server/service";
@@ -69,6 +69,7 @@ async function handle(request: Request) {
         },
         422,
       );
+    if (error instanceof MfaError) return json(mfaErrorBody(error), error.status);
     if (error instanceof ApiError)
       return json({ error: error.message }, error.status);
     console.error(JSON.stringify({ category: "dimension_request_error" }));
