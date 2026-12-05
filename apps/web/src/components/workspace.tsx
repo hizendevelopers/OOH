@@ -34,6 +34,7 @@ import {
 import type { Actor, Preview } from "@ibvs/domain";
 import { matchesFilter, localeDirection } from "@ibvs/domain";
 import type { Face, Assignment } from "@/server/service";
+import type { AssignmentPage, AssignmentSummary } from "@/server/assignment-list";
 import { LocationEditor } from "./location-editor";
 import { LocationMap } from "./location-map";
 import { WorkerManagement } from "./worker-management";
@@ -167,6 +168,8 @@ const words = {
     back: "العودة للمهام",
   },
 };
+// Visits fetched per request on the administrator's visit list (the server allows up to 500).
+const TASK_PAGE_SIZE = 100;
 async function api<T>(url: string, body?: unknown): Promise<T> {
   const r = await fetch("/api/" + url, {
     cache: "no-store",
@@ -272,6 +275,11 @@ export default function Workspace({
     [offline, setOffline] = useState(false);
   const [faces, setFaces] = useState<Face[]>([]),
     [tasks, setTasks] = useState<Assignment[]>([]),
+    // Visits are loaded a page at a time; the counts come from a separate summary.
+    [taskCursor, setTaskCursor] = useState<string | null>(null),
+    [taskTotal, setTaskTotal] = useState<number | null>(null),
+    [taskSummary, setTaskSummary] = useState<AssignmentSummary | null>(null),
+    [tasksBusy, setTasksBusy] = useState(false),
     [summary, setSummary] = useState<Summary | null>(null),
     [events, setEvents] = useState<Event[]>([]),
     [workers, setWorkers] = useState<
@@ -330,19 +338,37 @@ export default function Workspace({
     document.documentElement.dir = localeDirection(locale);
     document.documentElement.dataset.theme = dark ? "dark" : "light";
   }, [locale, dark]);
+  // Server-side filters of the visit list (city and search box), and a counter that drops stale responses.
+  const taskQuery = useRef({ city: "", q: "" });
+  const taskRequest = useRef(0);
+  const fetchTasks = useCallback((cursor?: string | null) => {
+    const params = new URLSearchParams({ paged: "true", limit: String(TASK_PAGE_SIZE) });
+    if (taskQuery.current.city) params.set("city", taskQuery.current.city);
+    if (taskQuery.current.q) params.set("q", taskQuery.current.q);
+    if (cursor) params.set("cursor", cursor);
+    return api<AssignmentPage>("assignments?" + params.toString());
+  }, []);
+  const showTasks = useCallback((page: AssignmentPage) => {
+    setTasks(page.items);
+    setTaskCursor(page.nextCursor);
+    setTaskTotal(page.total);
+  }, []);
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
+    const request = ++taskRequest.current;
     try {
-      const [f, a, s, e, w] = await Promise.all([
+      const [f, a, c, s, e, w] = await Promise.all([
         api<Face[]>("inventory"),
-        api<Assignment[]>("assignments"),
+        fetchTasks(),
+        api<AssignmentSummary>("assignments/summary"),
         api<Summary>("overview"),
         api<Event[]>("audit"),
         api<{ id: string; name: string; email: string }[]>("workers"),
       ]);
       setFaces(f);
-      setTasks(a);
+      if (request === taskRequest.current) showTasks(a);
+      setTaskSummary(c);
       setSummary(s);
       setEvents(e);
       setWorkers(w);
@@ -351,10 +377,71 @@ export default function Workspace({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [fetchTasks, showTasks]);
   useEffect(() => {
     void load();
   }, [load]);
+  // On the visits tab, the city and the search box filter on the server, so every matching visit can be reached.
+  useEffect(() => {
+    if (tab !== "assignments") return;
+    const next = { city, q: search.trim() };
+    if (next.city === taskQuery.current.city && next.q === taskQuery.current.q) return;
+    const timer = setTimeout(
+      async () => {
+        taskQuery.current = next;
+        const request = ++taskRequest.current;
+        setTasksBusy(true);
+        try {
+          const page = await fetchTasks();
+          if (request === taskRequest.current) showTasks(page);
+        } catch (e) {
+          if (request === taskRequest.current) setToast(localizeError((e as Error).message, locale === "ar"));
+        } finally {
+          setTasksBusy(false);
+        }
+      },
+      next.q === taskQuery.current.q ? 0 : 300,
+    );
+    return () => clearTimeout(timer);
+  }, [tab, city, search, fetchTasks, showTasks, locale]);
+  async function loadMoreTasks() {
+    if (!taskCursor || tasksBusy) return;
+    const request = taskRequest.current;
+    setTasksBusy(true);
+    try {
+      const page = await fetchTasks(taskCursor);
+      if (request !== taskRequest.current) return;
+      setTasks((current) => {
+        const seen = new Set(current.map((t) => t.assignment_id));
+        return [...current, ...page.items.filter((t) => !seen.has(t.assignment_id))];
+      });
+      setTaskCursor(page.nextCursor);
+    } catch (e) {
+      setToast(localizeError((e as Error).message, isAr));
+    } finally {
+      setTasksBusy(false);
+    }
+  }
+  // "Move city visits" needs every open visit in the city, not just the loaded page: ids only, from the server.
+  const [cityMovable, setCityMovable] = useState<{ assignment_id: string }[]>([]);
+  useEffect(() => {
+    if (tab !== "assignments" || !city) {
+      setCityMovable([]);
+      return;
+    }
+    let active = true;
+    api<{ ids: string[] }>("assignments/open-ids?" + new URLSearchParams({ city }).toString())
+      .then((r) => {
+        if (active) setCityMovable(r.ids.map((assignment_id) => ({ assignment_id })));
+      })
+      .catch(() => {
+        if (active) setCityMovable([]);
+      });
+    return () => {
+      active = false;
+    };
+    // The summary is refreshed after every change, so the list of movable visits follows it.
+  }, [tab, city, taskSummary]);
   // Arabic site names: when the administrator opens the dashboard, untranslated names are translated in the
   // background, one batch at a time, and the lists are refreshed afterwards. Runs once per page load.
   const [siteNames, setSiteNames] = useState<{
@@ -389,9 +476,10 @@ export default function Workspace({
           if (active) setSiteNames({ ...status, running: result.remaining > 0 });
         }
         if (active && translated) {
-          const [f, a] = await Promise.all([api<Face[]>("inventory"), api<Assignment[]>("assignments")]);
+          const request = ++taskRequest.current;
+          const [f, a] = await Promise.all([api<Face[]>("inventory"), fetchTasks()]);
           setFaces(f);
-          setTasks(a);
+          if (request === taskRequest.current) showTasks(a);
         }
       } catch (e) {
         // Translation is best effort, but the reason must be visible: otherwise the footer only
@@ -403,7 +491,7 @@ export default function Workspace({
     return () => {
       active = false;
     };
-  }, [actor.role, loading]);
+  }, [actor.role, loading, fetchTasks, showTasks]);
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(""), 6000);
@@ -532,10 +620,6 @@ export default function Workspace({
           (locationKind === "test" ? f.is_test : !f.is_test)),
     );
   const cityUnassigned = city ? unassignedIn(city) : [];
-  // Visits in the chosen city that nobody has started yet, so they can still change hands.
-  const cityMovable = city
-    ? tasks.filter((t) => t.city === city && ["assigned", "resurvey_requested"].includes(t.status))
-    : [];
   // Opens the assign form with every unassigned site in one city; shared by the toolbar and the city rows.
   const assignWholeCity = (name: string) => {
     setSelected(unassignedIn(name).map((f) => f.id));
@@ -567,9 +651,11 @@ export default function Workspace({
     },
     { id: "audit" as Tab, icon: ScrollText, label: t.audit },
   ];
-  const openCount = tasks.filter((a) =>
-    ["assigned", "resurvey_requested"].includes(a.status),
-  ).length;
+  // Open visits across the organization, counted on the server rather than from the loaded page.
+  const openCount = taskSummary?.open ?? 0;
+  const taskCities = taskSummary
+    ? taskSummary.cities.map((c) => ({ city: c.city, count: c.total, attention: 0 }))
+    : cityCounts(tasks);
   return (
     <div className="app-shell">
       <a href="#main" className="skip-link">
@@ -998,11 +1084,11 @@ export default function Workspace({
                     >
                       <option value="">
                         {locale === "ar" ? "كل المدن" : "All cities"} (
-                        {(tab === "inventory" ? faces : tasks).length})
+                        {tab === "inventory" ? faces.length : (taskSummary?.total ?? tasks.length)})
                       </option>
-                      {cityCounts(
-                        tab === "inventory" ? faces : tasks,
-                        tab === "inventory" ? (f) => needsLocationAttention(f) : () => false,
+                      {(tab === "inventory"
+                        ? cityCounts(faces, (f) => needsLocationAttention(f))
+                        : taskCities
                       ).map((c) => (
                         <option key={c.city} value={c.city}>
                           {cityLabel(c.city, isAr)} ({c.count}
@@ -1360,8 +1446,20 @@ export default function Workspace({
                       {tab === "inventory"
                         ? filteredFaces.length
                         : filteredTasks.length}{" "}
-                      {locale === "ar" ? "سجلاً" : "records"}
+                      {tab === "assignments" && taskTotal !== null && taskTotal > filteredTasks.length
+                        ? locale === "ar"
+                          ? `من ${taskTotal} سجلاً`
+                          : `of ${taskTotal} records`
+                        : locale === "ar"
+                          ? "سجلاً"
+                          : "records"}
                     </span>
+                    {tab === "assignments" && taskCursor && (
+                      <button className="secondary" disabled={tasksBusy} onClick={() => void loadMoreTasks()}>
+                        {tasksBusy ? <LoaderCircle className="spin" size={16} /> : null}
+                        {locale === "ar" ? "عرض المزيد" : "Load more"}
+                      </button>
+                    )}
                     {tab === "inventory" && siteNames && siteNames.remaining > 0 && (
                       <span role="status">
                         {!siteNames.configured

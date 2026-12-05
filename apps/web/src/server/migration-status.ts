@@ -21,6 +21,7 @@ export const REQUIRED_MIGRATIONS = [
   "016_worker_addresses.sql",
   "017_evidence_objects.sql",
   "018_site_name_translations.sql",
+  "021_assignment_list_index.sql",
 ] as const;
 
 export type MigrationStatus = {

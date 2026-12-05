@@ -73,7 +73,24 @@ async function handle(request: Request) {
       if (route === "inventory") return json(await inventory(actor));
       if (route === "workers") return json(await workers(actor));
       if (route === "audit") return json(await auditLog(actor));
-      if (route === "assignments") return json(await assignments(actor));
+      if (route === "assignments") {
+        // paged=true: administrator list, one page at a time ({ items, nextCursor, limit, total }).
+        // Without it the plain array stays, for the field app and offline sync.
+        const params = new URL(request.url).searchParams;
+        if (params.get("paged") === "true") {
+          const { assignmentPage } = await import("@/server/assignment-list");
+          return json(await assignmentPage(actor, params));
+        }
+        return json(await assignments(actor));
+      }
+      if (route === "assignments/summary") {
+        const { assignmentSummary } = await import("@/server/assignment-list");
+        return json(await assignmentSummary(actor));
+      }
+      if (route === "assignments/open-ids") {
+        const { openAssignmentIds } = await import("@/server/assignment-list");
+        return json(await openAssignmentIds(actor, new URL(request.url).searchParams.get("city")));
+      }
       if (route.startsWith("assignments/")) {
         const [task] = await assignments(actor, route.split("/")[1]);
         if (!task) throw new ApiError(404, "Assignment not found");
