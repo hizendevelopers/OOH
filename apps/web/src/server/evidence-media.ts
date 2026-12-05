@@ -225,6 +225,34 @@ export type EvidenceFile = {
   headers: Record<string, string>;
 };
 
+// Size of each piece of a streamed evidence response.
+export const EVIDENCE_STREAM_CHUNK = 256 * 1024;
+
+// The HTTP response for an evidence file, streamed in pieces. Vercel limits a function's buffered
+// response body to 4.5 MB "except for streamed responses" (vercel.com/docs/functions/limitations,
+// "Request body size"); gallery originals may be up to 6 MB. The bytes are sent exactly as given, with
+// an explicit Content-Length and the file's own headers. Access has already been checked by the
+// function that produced the file.
+export function evidenceResponse(file: EvidenceFile): Response {
+  const { bytes } = file;
+  let offset = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.length) {
+        controller.close();
+        return;
+      }
+      const end = Math.min(offset + EVIDENCE_STREAM_CHUNK, bytes.length);
+      // A copy, so the stream never hands out a view of a shared Buffer pool.
+      controller.enqueue(Uint8Array.prototype.slice.call(bytes, offset, end));
+      offset = end;
+    },
+  });
+  return new Response(body, {
+    headers: { ...file.headers, "Content-Length": String(bytes.length) },
+  });
+}
+
 const common = {
   "Cache-Control": "private, no-store",
   "X-Content-Type-Options": "nosniff",
