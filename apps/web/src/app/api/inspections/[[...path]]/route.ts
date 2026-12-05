@@ -25,11 +25,18 @@ export const dynamic = "force-dynamic";
 // server running this code. Without an explicit limit the platform's short default cut these
 // requests off mid-transaction, so no visit could ever be completed.
 export const maxDuration = 60;
-const json = (body: unknown, status = 200) =>
+const json = (body: unknown, status = 200, extra: Record<string, string> = {}) =>
   Response.json(body, {
     status,
-    headers: { "Cache-Control": "private, no-store" },
+    headers: { "Cache-Control": "private, no-store", ...extra },
   });
+// A busy preview queue answers 503 with a hint of when to try again.
+function retryAfter(e: ApiError): Record<string, string> {
+  const d = e.details as { code?: string; retryAfterSeconds?: number } | undefined;
+  return e.status === 503 && d?.code === "PREVIEW_BUSY" && Number.isFinite(d.retryAfterSeconds)
+    ? { "Retry-After": String(d.retryAfterSeconds) }
+    : {};
+}
 async function body(request: Request, limit: number) {
   if (Number(request.headers.get("content-length") || 0) > limit)
     throw new ApiError(413, "Request too large");
@@ -155,6 +162,7 @@ async function handle(request: Request) {
           ? { error: e.message, requestId }
           : { error: e.message, requestId, details: e.details },
         e.status,
+        retryAfter(e),
       );
     if (e instanceof z.ZodError)
       return json({ error: "Invalid inspection request", requestId }, 422);

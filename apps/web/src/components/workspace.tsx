@@ -2021,7 +2021,7 @@ export default function Workspace({
                   batchSize: moveCityOperation().batchSize,
                 });
                 const s = await runMoveCity(state as BulkState<MoveCityParams, MoveCityResult>);
-                const { moved, kept } = moveCityTotals(s.results);
+                const { moved, kept } = moveCityTotals(s.results, s.resultsReconciled);
                 await finishBulk(s, () => {
                 setMoveCityFrom(null);
                 setToast(
