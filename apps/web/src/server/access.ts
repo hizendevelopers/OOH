@@ -46,14 +46,22 @@ export async function currentActor(): Promise<ServerActor> {
     [result.user.id],
   );
   if (!member) throw new ApiError(403, "No active organization membership");
-  const [security] = await db.query<{ enabled: boolean | null; verified_at: Date | string | null }>(
+  const sessionId = typeof result.session.id === "string" && result.session.id ? result.session.id : undefined;
+  // The step-up time is read for this user and this exact session only (migration 020).
+  const [security] = await db.query<{
+    enabled: boolean | null;
+    verified_at: Date | string | null;
+    step_up_at?: Date | string | null;
+  }>(
     `SELECT u."twoFactorEnabled" AS enabled,
-       (SELECT max(t."verifiedAt") FROM "twoFactor" t WHERE t."userId" = u.id AND t.verified) AS verified_at
+       (SELECT max(t."verifiedAt") FROM "twoFactor" t WHERE t."userId" = u.id AND t.verified) AS verified_at,
+       (SELECT max(s.verified_at) FROM mfa_step_ups s WHERE s.user_id = u.id AND s.session_id = $2) AS step_up_at
      FROM "user" u WHERE u.id = $1`,
-    [result.user.id],
+    [result.user.id, sessionId ?? null],
   );
   const verifiedAt = security?.verified_at ? new Date(security.verified_at).getTime() : null;
   const createdAt = result.session.createdAt ? new Date(result.session.createdAt).getTime() : null;
+  const stepUpAt = sessionId && security?.step_up_at ? new Date(security.step_up_at).getTime() : null;
   return {
     id: result.user.id,
     organizationId: member.organization_id,
@@ -64,6 +72,8 @@ export async function currentActor(): Promise<ServerActor> {
       enrolled: security?.enabled === true,
       verifiedAt: verifiedAt !== null && Number.isFinite(verifiedAt) ? verifiedAt : null,
       sessionCreatedAt: createdAt !== null && Number.isFinite(createdAt) ? createdAt : null,
+      ...(sessionId ? { sessionId } : {}),
+      ...(stepUpAt !== null && Number.isFinite(stepUpAt) ? { stepUpAt } : {}),
     },
   };
 }

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { currentActor, signInRequired } from "@/server/access";
-import { MfaError, purposeForMethod, requireAccess } from "@/server/mfa-gate";
+import { MfaError, STEP_UP_REQUIRED, purposeForMethod, requireAccess } from "@/server/mfa-gate";
 import { createWorker } from "@/server/worker-management";
 import { getDb } from "@/server/db";
 import { ConfigurationError } from "@/server/env";
@@ -234,7 +234,11 @@ async function handle(request: Request) {
       );
     }
     if (error instanceof MfaError)
-      return json({ error: error.message, code: error.code, requestId }, error.status);
+      return json(
+        // action tells the client it can re-verify with POST /api/security/step-up instead of signing out.
+        { error: error.message, code: error.code, ...(error.stepUp ? { action: STEP_UP_REQUIRED } : {}), requestId },
+        error.status,
+      );
     if (error instanceof ApiError)
       return json({ error: error.message, requestId }, error.status);
     if (error instanceof z.ZodError)
