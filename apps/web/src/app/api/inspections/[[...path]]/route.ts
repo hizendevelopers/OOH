@@ -13,7 +13,7 @@ import {
   inspectionHistory,
   submissions,
 } from "@/server/inspections";
-import { evidenceOriginal, evidencePreview } from "@/server/evidence-media";
+import { evidenceOriginal, evidencePreview, evidenceResponse } from "@/server/evidence-media";
 import {
   inspectionInput,
   CHUNK_SIZE,
@@ -92,7 +92,8 @@ async function handle(request: Request) {
             : await evidenceOriginal(actor, id, kind, {
                 download: query.get("download") === "1",
               });
-        return new Response(new Uint8Array(file.bytes), { headers: file.headers });
+        // Streamed: originals may exceed the 4.5 MB limit Vercel puts on buffered response bodies.
+        return evidenceResponse(file);
       }
     }
     if (request.method === "POST" || request.method === "PUT") {
