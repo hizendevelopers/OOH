@@ -567,8 +567,8 @@ describe("IBVS-009 negative paths that must stay refused", () => {
     const d = await detail(asAdmin(adminA), mainId);
     const decisionsBefore = await count("SELECT count(*)::text n FROM review_decisions WHERE inspection_id=$1", [mainId]);
     const decision = await call(stale, "POST", `reviews/${mainId}/decision`, approval(d.review.version, d.report!.assessmentHash));
-    // Refused with the re-authentication message. Note (FINDING-02): the reviews and inspections routes drop the
-    // machine-readable `code` that the catch-all route returns, so only status + message are asserted here.
+    // Refused with the re-authentication message. Only status + message are asserted (FINDING-02: this route may or
+    // may not also return the machine-readable `code`; an extra field is tolerated by toMatchObject).
     expect(decision).toMatchObject({ status: 403, body: { error: "Sign in again with your authenticator code to make this change." } });
     expect(await count("SELECT count(*)::text n FROM review_decisions WHERE inspection_id=$1", [mainId])).toBe(decisionsBefore);
     expect(await count("SELECT count(*)::text n FROM assignments WHERE face_id=$1", [faces["WF-004"]])).toBe(0);
@@ -599,7 +599,7 @@ describe("IBVS-009 discovered defects (documented, expected to fail until fixed)
   // short-edge rule that the camera path (inspections.ts completePhoto) and the review-time imageAnalysis
   // (apps/web/src/server/image-analysis.ts) enforce. The visit is received, but every later risk assessment marks the
   // photo "integrity_failure / missing_or_invalid_private_JPEG" with blocksApproval, so it can never be approved.
-  let bugReport: RiskReport;
+  let bugReport: RiskReport | undefined;
   it("BUG-01 (current behaviour) a 400x240 gallery original is approved at upload, then flagged as an integrity failure at review", async () => {
     const task = await taskFor(worker, "WF-004");
     const onSite = { lat: SITE4.lat + 0.00003, lon: SITE4.lon };
@@ -628,9 +628,18 @@ describe("IBVS-009 discovered defects (documented, expected to fail until fixed)
     const refused = await call(asAdmin(adminA), "POST", `reviews/${id}/decision`, approval(d.review.version, bugReport.assessmentHash));
     expect(refused).toMatchObject({ status: 422, body: { error: "Integrity failure requires resurvey" } });
   });
-  // Desired invariant. Fails today (see the test above); flip to it() once the gallery path and analysis agree.
-  it.fails("BUG-01 a gallery original accepted at upload must not later block approval as an integrity failure", () => {
-    expect(bugReport.signals.map((s) => s.code)).not.toContain("integrity_failure");
-    expect(bugReport.blocksApproval).toBe(false);
+  // Desired invariant, which is violated today. This is deliberately NOT it.fails: it.fails passes on any thrown
+  // error, so a missing precondition (the test above failed or was skipped) would show green. Here the preconditions
+  // are ordinary assertions, and only the invariant itself is expected to fail, with its own assertion message.
+  // When BUG-01 is fixed this test goes red: then replace it with plain assertions of the invariant.
+  it("BUG-01 (open defect) a gallery original accepted at upload must not later block approval as an integrity failure", () => {
+    expect(bugReport, "precondition: the BUG-01 current-behaviour test must have run and produced a report").toBeDefined();
+    const report = bugReport!;
+    expect(Array.isArray(report.signals)).toBe(true);
+    const invariant = () => {
+      expect(report.signals.map((s) => s.code), "BUG-01 invariant").not.toContain("integrity_failure");
+      expect(report.blocksApproval, "BUG-01 invariant").toBe(false);
+    };
+    expect(invariant).toThrow(/BUG-01 invariant/);
   });
 });
