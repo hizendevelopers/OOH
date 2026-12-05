@@ -35,6 +35,7 @@ import {
   type RiskReport,
 } from "../../../../packages/domain/src/risk";
 import EvidenceMap from "./map";
+import { EvidenceOriginalLink, evidencePreviewUrl } from "@/components/evidence-image";
 
 // Arabic names for the evidence and audit codes the server sends. English mode shows the code as before.
 const photoKindAr: Record<string, string> = {
@@ -729,7 +730,7 @@ export default function ReviewWorkspace({ actor }: { actor: Actor }) {
                                 }}
                               >
                                 <Image
-                                  src={`/api/inspections/${detail.inspection.id}/media/${kind}?retry=${photoRetry}`}
+                                  src={evidencePreviewUrl(detail.inspection.id, kind, photoRetry)}
                                   onError={() =>
                                     setPhotoErrors((previous) =>
                                       previous.includes(kind)
@@ -781,6 +782,11 @@ export default function ReviewWorkspace({ actor }: { actor: Actor }) {
                                     >
                                       {t("Retry photo", "إعادة تحميل الصورة")}
                                     </button>
+                                    <EvidenceOriginalLink
+                                      inspectionId={detail.inspection.id}
+                                      kind={kind}
+                                      ar={ar}
+                                    />
                                   </div>
                                 )}
                                 <strong>
@@ -1498,7 +1504,7 @@ export default function ReviewWorkspace({ actor }: { actor: Actor }) {
         {selected && (
           <Image
             unoptimized
-            src={`/api/inspections/${selected}/media/${zoom}?retry=${photoRetry}`}
+            src={evidencePreviewUrl(selected, zoom, photoRetry)}
             onError={() =>
               setPhotoErrors((previous) =>
                 previous.includes(zoom) ? previous : [...previous, zoom],
