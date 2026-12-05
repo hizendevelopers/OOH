@@ -74,6 +74,11 @@ type Kind = (typeof kinds)[number];
 // angle_3: not an image format the server accepts; angle_4: HEIC declaring too many pixels.
 const originals = {} as Record<Kind, Buffer>;
 let inspectionId = "";
+// tests/fixtures/synthetic-hevc-huge-first-image.heic: the same coded picture as two top-level items.
+// Item 1 declares 8000x4000 (32 MP) and is listed first; item 2 is the 128x96 primary. sharp reports
+// only the primary (128x96), while heic-decode's single-image decode would pick item 1.
+const hugeFirstImage = readFileSync(path.join(import.meta.dirname, "fixtures", "synthetic-hevc-huge-first-image.heic"));
+let hugeFirstId = "";
 
 async function get(actor: ServerActor, url: string) {
   session.actor = actor;
@@ -82,15 +87,34 @@ async function get(actor: ServerActor, url: string) {
 const bytesOf = async (response: Response) => Buffer.from(await response.arrayBuffer());
 const preview = (kind: Kind) => get(admin, `${inspectionId}/media/${kind}?variant=preview`);
 
-// The real heic-decode, counting its calls.
+type Decoded = { width: number; height: number; data: Uint8ClampedArray };
+type Images = { width: number; height: number; decode: () => Promise<Decoded> }[] & { dispose?: () => void };
+type RealHeicDecode = { all: (input: { buffer: Uint8Array }) => Promise<Images> };
+
+// The real heic-decode, recording the sizes it reports and counting the images it decodes.
 let realDecodes = 0;
+let realSizes: string[] = [];
 const countingRealDecoder = async () => {
-  const real = (await import("heic-decode")).default;
-  return (input: { buffer: Uint8Array }) => {
-    realDecodes++;
-    return real(input);
+  const real = (await import("heic-decode")).default as unknown as RealHeicDecode;
+  return {
+    all: async (input: { buffer: Uint8Array }) => {
+      const images = await real.all(input);
+      realSizes = images.map((i) => `${i.width}x${i.height}`);
+      for (const image of images) {
+        const decode = image.decode;
+        image.decode = () => {
+          realDecodes++;
+          return decode();
+        };
+      }
+      return images;
+    },
   };
 };
+// A stand-in decoder holding one image of the given size.
+const oneImage = (width: number, height: number, decode: () => Promise<Decoded>) => async () => ({
+  all: async () => [{ width, height, decode }] as Images,
+});
 
 beforeAll(async () => {
   delete process.env.DATABASE_URL;
@@ -106,47 +130,66 @@ beforeAll(async () => {
   }
   for (const user of [worker, otherWorker])
     await db.query("INSERT INTO worker_profiles(user_id,organization_id) VALUES($1,$2)", [user.id, user.organizationId]);
-  await importCsv(admin, ["code,structure_code,city,latitude,longitude", "PV-001,PVS-001,Baghdad,33,44"].join("\n"), "preview.csv");
-  const [face] = await inventory(admin);
-  await assign(admin, { faceIds: [face.id], workerId: worker.id, dueDate: "2099-12-31" });
+  await importCsv(
+    admin,
+    ["code,structure_code,city,latitude,longitude", "PV-001,PVS-001,Baghdad,33,44", "PV-002,PVS-002,Baghdad,33,44"].join("\n"),
+    "preview.csv",
+  );
+  const faces = (await inventory(admin)).sort((a, b) => a.code.localeCompare(b.code));
+  await assign(admin, { faceIds: faces.map((f) => f.id), workerId: worker.id, dueDate: "2099-12-31" });
   await db.query("UPDATE assignments SET created_at = now() - interval '2 days'");
-  const [task] = await assignments(worker);
+  const tasks = await assignments(worker);
 
-  originals.front = await jpegWithExif({ lat: 33, lon: 44, dateTime: baghdadExifText(Date.now() - 600000), width: 320, height: 240 });
+  async function visit(faceIndex: number, files: Partial<Record<Kind, Buffer>>) {
+    const face = faces[faceIndex];
+    const task = tasks.find((t) => t.id === face.id)!;
+    const at = new Date().toISOString();
+    const entries = Object.entries(files) as [Kind, Buffer][];
+    const input: InspectionInput = {
+      operationId: crypto.randomUUID(),
+      assignmentId: task.assignment_id,
+      faceId: face.id,
+      faceCode: face.code,
+      assignmentVersion: task.version,
+      challengeId: null,
+      photos: entries.map(([kind, bytes]) => ({
+        kind,
+        bytes: bytes.length,
+        sha256: digest(bytes),
+        capturedAt: at,
+        captureMode: "gallery_original" as const,
+        gps: { status: "unavailable" as const, observedAt: at },
+        source: "gallery" as const,
+      })),
+    };
+    const id = (await beginInspection(worker, input)).inspectionId;
+    for (const [kind, bytes] of entries) {
+      await uploadPart(worker, id, kind, 0, bytes);
+      await completePhoto(worker, id, kind);
+    }
+    return id;
+  }
+
+  const when = baghdadExifText(Date.now() - 600000);
+  originals.front = await jpegWithExif({ lat: 33, lon: 44, dateTime: when, width: 320, height: 240 });
   originals.wide = await realHeif();
   originals.angle_1 = hevc;
   originals.angle_2 = malformedHevc();
   originals.angle_3 = Buffer.concat([Buffer.from("GIF89a", "ascii"), randomBytes(512)]);
   originals.angle_4 = oversizedHevc();
-  const at = new Date().toISOString();
-  const input: InspectionInput = {
-    operationId: crypto.randomUUID(),
-    assignmentId: task.assignment_id,
-    faceId: face.id,
-    faceCode: face.code,
-    assignmentVersion: task.version,
-    challengeId: null,
-    photos: kinds.map((kind) => ({
-      kind,
-      bytes: originals[kind].length,
-      sha256: digest(originals[kind]),
-      capturedAt: at,
-      captureMode: "gallery_original" as const,
-      gps: { status: "unavailable" as const, observedAt: at },
-      source: "gallery" as const,
-    })),
-  };
-  inspectionId = (await beginInspection(worker, input)).inspectionId;
-  for (const kind of kinds) {
-    await uploadPart(worker, inspectionId, kind, 0, originals[kind]);
-    await completePhoto(worker, inspectionId, kind);
-  }
+  inspectionId = await visit(0, originals);
+  hugeFirstId = await visit(1, {
+    front: await jpegWithExif({ lat: 33, lon: 44, dateTime: when, width: 321, height: 240 }),
+    wide: hugeFirstImage,
+    angle_1: await jpegWithExif({ lat: 33, lon: 44, dateTime: when, width: 322, height: 240 }),
+  });
 });
 afterAll(closeDb);
 beforeEach(() => {
   setHeicDecoderForTests(null);
   setPreviewLimitsForTests(null);
   realDecodes = 0;
+  realSizes = [];
 });
 afterEach(() => {
   setHeicDecoderForTests(null);
@@ -215,10 +258,10 @@ it("decodes a real HEVC-coded HEIC with the real heic-decode, and serves the nex
 });
 
 it("scales a large decoded HEIC down to the preview size", async () => {
-  setHeicDecoderForTests(async () => async () => {
-    const width = 4032, height = 3024;
-    return { width, height, data: new Uint8ClampedArray(width * height * 4).fill(200) };
-  });
+  const width = 4032, height = 3024;
+  setHeicDecoderForTests(
+    oneImage(width, height, async () => ({ width, height, data: new Uint8ClampedArray(width * height * 4).fill(200) })),
+  );
   const response = await preview("angle_1");
   expect(await sharp(await bytesOf(response)).metadata()).toMatchObject({ format: "jpeg", width: PREVIEW_MAX_SIDE, height: 1536 });
 });
@@ -241,17 +284,50 @@ it("answers 415 when the real decoder fails on a malformed HEIC, and the origina
 
 it("refuses without decoding: an unknown format, and a HEIC declaring more than 24 MP", async () => {
   vi.spyOn(console, "error").mockImplementation(() => undefined);
-  const decoder = vi.fn();
-  setHeicDecoderForTests(async () => decoder);
+  const all = vi.fn();
+  setHeicDecoderForTests(async () => ({ all }));
   for (const [kind, format] of [["angle_3", "unknown"], ["angle_4", "heic"]] as const) {
     const response = await preview(kind);
     expect(response.status).toBe(415);
     expect(await response.json()).toMatchObject({ details: { code: "PREVIEW_UNAVAILABLE", format } });
   }
-  expect(decoder).not.toHaveBeenCalled();
+  expect(all).not.toHaveBeenCalled();
   // The originals are still there, unchanged.
   for (const kind of ["angle_3", "angle_4"] as const)
     expect(digest(await bytesOf(await get(admin, `${inspectionId}/media/${kind}?download=1`)))).toBe(digest(originals[kind]));
+});
+
+it("refuses a HEIC whose primary is small but another top-level image exceeds 24 MP, before decoding", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  vi.spyOn(console, "log").mockImplementation(() => undefined);
+  // What sharp sees: only the small primary, inside the cap.
+  expect(await sharp(hugeFirstImage).metadata()).toMatchObject({ width: 128, height: 96 });
+  setHeicDecoderForTests(countingRealDecoder);
+  const response = await get(admin, `${hugeFirstId}/media/wide?variant=preview`);
+  expect(response.status).toBe(415);
+  expect(await response.json()).toMatchObject({ details: { code: "PREVIEW_UNAVAILABLE", format: "heic" } });
+  // The real decoder listed both images, the huge one first, and decoded neither.
+  expect(realSizes).toEqual(["8000x4000", "128x96"]);
+  expect(realDecodes).toBe(0);
+  const original = await get(admin, `${hugeFirstId}/media/wide?download=1`);
+  expect(digest(await bytesOf(original))).toBe(digest(hugeFirstImage));
+});
+
+it("decodes only the image that was checked: the one matching the primary's size", async () => {
+  const decodedSizes: string[] = [];
+  const image = (width: number, height: number) => ({
+    width,
+    height,
+    decode: async () => {
+      decodedSizes.push(`${width}x${height}`);
+      return { width, height, data: new Uint8ClampedArray(width * height * 4).fill(120) };
+    },
+  });
+  setHeicDecoderForTests(async () => ({ all: async () => [image(64, 48), image(128, 96)] as Images }));
+  const response = await preview("angle_1"); // primary 128x96
+  expect(response.status).toBe(200);
+  expect(decodedSizes).toEqual(["128x96"]);
+  expect(await sharp(await bytesOf(response)).metadata()).toMatchObject({ width: 128, height: 96 });
 });
 
 it("bounds the decode queue (503 PREVIEW_BUSY), shares one decode per original, and times out a slow decode", async () => {
@@ -260,11 +336,13 @@ it("bounds the decode queue (503 PREVIEW_BUSY), shares one decode per original, 
   const begun = new Promise<void>((resolve) => (started = resolve));
   let finish!: (error: Error) => void;
   let calls = 0;
-  setHeicDecoderForTests(async () => () => {
-    calls++;
-    started();
-    return new Promise((_, reject) => (finish = reject));
-  });
+  setHeicDecoderForTests(
+    oneImage(128, 96, () => {
+      calls++;
+      started();
+      return new Promise((_, reject) => (finish = reject));
+    }),
+  );
   setPreviewLimitsForTests({ maxWaiting: 0, decodeTimeoutMs: 300 });
   const first = preview("angle_1");
   await begun;
@@ -295,7 +373,7 @@ it("lets a bounded number of requests wait their turn", async () => {
     if (decoder.mock.calls.length === 1) await new Promise<void>((resolve) => (finish = resolve));
     return { width: 4, height: 4, data: new Uint8ClampedArray(64).fill(90) };
   });
-  setHeicDecoderForTests(async () => decoder);
+  setHeicDecoderForTests(oneImage(4, 4, decoder));
   setPreviewLimitsForTests({ maxWaiting: 1 });
   const first = preview("angle_1");
   await vi.waitFor(() => expect(decoder).toHaveBeenCalledTimes(1));
@@ -323,7 +401,7 @@ it("never changes the stored originals, their hashes, formats or verdicts when p
   expect(after).toEqual(before);
   // No preview was written anywhere (the object list is identical), and every stored object still
   // hashes to its record.
-  expect((after.objects as { key: string }[]).filter((o) => o.key.includes("/original-"))).toHaveLength(kinds.length);
+  expect((after.objects as { key: string }[]).filter((o) => o.key.startsWith(`${inspectionId}/`) && o.key.includes("/original-"))).toHaveLength(kinds.length);
   expect((after.objects as { key: string }[]).some((o) => o.key.includes("preview"))).toBe(false);
   for (const row of after.objects as { sha256: string; data: Uint8Array }[]) expect(digest(Buffer.from(row.data))).toBe(row.sha256);
   for (const kind of kinds) {
