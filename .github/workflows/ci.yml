@@ -1,11 +1,24 @@
 name: IBVS validation
 on: [push, pull_request]
+# Least privilege for the automatic GITHUB_TOKEN. No job pushes, comments or deploys.
+permissions:
+  contents: read
+# Pull request runs: a newer push to the same PR cancels the older run.
+# Push runs: one group per commit SHA, so a push run is never cancelled or skipped.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# The job ids "spatial-contract" and "validate" are the required status check names in
+# branch protection / rulesets. Do not rename them and do not give them a `name:`.
+# Actions are pinned to full commit SHAs (comment = release tag); Dependabot updates both.
 jobs:
   spatial-contract:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgis:
-        image: postgis/postgis:17-3.5
+        # postgis/postgis:17-3.5 pinned to its multi-arch image index digest (resolved 2026-12-06).
+        image: postgis/postgis:17-3.5@sha256:01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6
         env:
           POSTGRES_DB: ibvs_ci_only
           POSTGRES_USER: ibvs_ci
@@ -19,8 +32,10 @@ jobs:
       DATABASE_URL: postgresql://ibvs_ci:isolated-ci-not-a-production-secret@localhost:5432/ibvs_ci_only
       IBVS_POSTGIS_TEST_URL: postgresql://ibvs_ci:isolated-ci-not-a-production-secret@localhost:5432/ibvs_ci_only
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -31,9 +46,12 @@ jobs:
       - run: npm run test:postgis
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -45,7 +63,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - name: Browser acceptance on isolated demo data
         run: npm run test:browser
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: browser-results

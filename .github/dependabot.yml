@@ -1,0 +1,27 @@
+# Dependabot version updates. See docs/ops/github-protection.md.
+# Dependabot alerts / security updates are separate repository settings (owner action).
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"            # npm workspaces: the root package-lock.json covers apps/* and packages/*
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
+    labels: ["dependencies"]
+
+  # Keeps the SHA-pinned actions in .github/workflows current (updates the SHA and the
+  # "# vX.Y.Z" comment together).
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]
+    labels: ["dependencies", "ci"]
