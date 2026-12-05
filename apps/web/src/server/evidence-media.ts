@@ -44,6 +44,7 @@ let loadHeicDecoder: () => Promise<HeicDecoder> = realHeicDecoder;
 export function setHeicDecoderForTests(loader: (() => Promise<HeicDecoder>) | null) {
   loadHeicDecoder = loader ?? realHeicDecoder;
   previews.clear();
+  inFlight.clear();
   cachedBytes = 0;
 }
 
@@ -52,6 +53,7 @@ export function setHeicDecoderForTests(loader: (() => Promise<HeicDecoder>) | nu
 const CACHE_ENTRIES = 32;
 const CACHE_BYTES = 48 * 1024 * 1024;
 const previews = new Map<string, Buffer>();
+const inFlight = new Map<string, Promise<Buffer>>();
 let cachedBytes = 0;
 function remember(key: string, jpeg: Buffer) {
   previews.set(key, jpeg);
@@ -63,35 +65,128 @@ function remember(key: string, jpeg: Buffer) {
   }
 }
 
-// One decode at a time per server process: a 12-megapixel photo needs about 50 MB of pixels, and the
-// WebAssembly decoder works synchronously.
-let queue: Promise<unknown> = Promise.resolve();
-function serially<T>(work: () => Promise<T>): Promise<T> {
-  const run = queue.then(work, work);
-  queue = run.catch(() => undefined);
-  return run;
+// Limits on preview work, so a reviewer (or a hostile original) cannot exhaust the server.
+// Pixels: the same cap as camera captures (inspections.ts). A 24 MP image is about 96 MB of RGBA.
+export const PREVIEW_MAX_PIXELS = 24_000_000;
+export const PREVIEW_RETRY_AFTER_SECONDS = 5;
+const defaultLimits = {
+  // Requests allowed to wait while one decode runs; any more get 503 PREVIEW_BUSY.
+  maxWaiting: 4,
+  // How long a request may wait for its turn before it gets 503 PREVIEW_BUSY.
+  queueWaitMs: 15_000,
+  // How long one preview may take before the request gets 415 PREVIEW_UNAVAILABLE. sharp's own work is
+  // also cut off (sharp.timeout). The WebAssembly decode is synchronous and cannot be interrupted part
+  // way; it is bounded instead by the pixel cap, checked before it starts.
+  decodeTimeoutMs: 20_000,
+};
+const limits = { ...defaultLimits };
+
+// Tests shorten the limits (or pass null to restore the defaults).
+export function setPreviewLimitsForTests(next: Partial<typeof defaultLimits> | null) {
+  Object.assign(limits, next ?? defaultLimits);
+}
+
+// Refused without decoding (unknown size, too many pixels, not an evidence format).
+class PreviewRefused extends Error {}
+const busy = () =>
+  new ApiError(503, "Preview service busy; retry shortly or download the original", {
+    code: "PREVIEW_BUSY",
+    retryAfterSeconds: PREVIEW_RETRY_AFTER_SECONDS,
+  });
+
+// One decode at a time per server process: decoding needs the whole image in memory, and the
+// WebAssembly decoder works synchronously. A bounded number of requests may wait their turn.
+let running = false;
+const waiting: { resolve: () => void; timer: ReturnType<typeof setTimeout> }[] = [];
+function acquire(): Promise<void> {
+  if (!running) {
+    running = true;
+    return Promise.resolve();
+  }
+  if (waiting.length >= limits.maxWaiting) return Promise.reject(busy());
+  return new Promise((resolve, reject) => {
+    const entry = {
+      resolve,
+      timer: setTimeout(() => {
+        waiting.splice(waiting.indexOf(entry), 1);
+        reject(busy());
+      }, limits.queueWaitMs),
+    };
+    waiting.push(entry);
+  });
+}
+function release() {
+  const next = waiting.shift();
+  if (next) {
+    clearTimeout(next.timer);
+    next.resolve(); // The slot passes straight to the next request.
+  } else running = false;
+}
+async function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  await acquire();
+  let job: Promise<T>;
+  try {
+    job = work();
+  } catch (e) {
+    release();
+    throw e;
+  }
+  // The slot is freed when the work really ends, even if this request stopped waiting for it.
+  job.then(release, release);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      job,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Preview timed out")), limits.decodeTimeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const toJpeg = (image: ReturnType<typeof sharp>) =>
   image
     .resize(PREVIEW_MAX_SIDE, PREVIEW_MAX_SIDE, { fit: "inside", withoutEnlargement: true })
     .jpeg({ quality: 85, mozjpeg: true })
+    .timeout({ seconds: Math.max(1, Math.ceil(limits.decodeTimeoutMs / 1000)) })
     .toBuffer();
 
 async function drawPreview(original: Buffer): Promise<Buffer> {
-  // sharp first: it handles AV1-coded HEIF and anything else libvips can read. libheif applies the
-  // file's rotation itself, and sharp writes no metadata unless asked, so the preview has no EXIF/GPS.
+  // The declared size first, from the container (for HEIF, the ispe property), before any pixels are
+  // allocated. A file whose size cannot be read is not decoded at all.
+  let declared: { width?: number; height?: number };
   try {
-    return await toJpeg(sharp(original, { failOn: "error" }).rotate());
+    declared = await sharp(original, { limitInputPixels: PREVIEW_MAX_PIXELS }).metadata();
   } catch {
-    // HEVC: fall through to the WebAssembly decoder.
+    throw new PreviewRefused("Image size could not be read");
+  }
+  const { width = 0, height = 0 } = declared;
+  if (!width || !height) throw new PreviewRefused("Image size could not be read");
+  if (width * height > PREVIEW_MAX_PIXELS) throw new PreviewRefused(`Image too large: ${width}x${height}`);
+
+  // sharp first: it handles AV1-coded HEIF. libheif applies the file's rotation itself, and sharp
+  // writes no metadata unless asked, so the preview has no EXIF/GPS.
+  try {
+    return await toJpeg(sharp(original, { failOn: "error", limitInputPixels: PREVIEW_MAX_PIXELS }).rotate());
+  } catch {
+    // HEVC (no decoder in the prebuilt sharp): fall through to the WebAssembly decoder.
   }
   const decode = await loadHeicDecoder();
-  const { width, height, data } = await decode({ buffer: new Uint8Array(original) });
-  if (!width || !height || data.length !== width * height * 4) throw new Error("Decoder returned no image");
+  const decoded = await decode({ buffer: new Uint8Array(original) });
+  if (
+    !decoded.width ||
+    !decoded.height ||
+    decoded.width * decoded.height > PREVIEW_MAX_PIXELS ||
+    decoded.data.length !== decoded.width * decoded.height * 4
+  )
+    throw new Error("Decoder returned no usable image");
+  const { data } = decoded;
   return toJpeg(
     sharp(Buffer.from(data.buffer, data.byteOffset, data.byteLength), {
-      raw: { width, height, channels: 4 },
+      raw: { width: decoded.width, height: decoded.height, channels: 4 },
+      limitInputPixels: PREVIEW_MAX_PIXELS,
     }),
   );
 }
@@ -146,19 +241,34 @@ export async function evidencePreview(actor: Actor, id: string, kind: PhotoKind)
         "X-Evidence-Format": "jpeg",
       },
     };
+  const unavailable = (reason: unknown) => {
+    console.error(
+      JSON.stringify({ category: "evidence_preview_failed", kind, format: format ?? "unknown", ...errorFacts(reason) }),
+    );
+    return new ApiError(415, "Preview unavailable; download the original", {
+      code: "PREVIEW_UNAVAILABLE",
+      format: format ?? "unknown",
+    });
+  };
+  // Previews are drawn only from the formats the server accepts as evidence; nothing else is decoded.
+  if (format !== "heic" && format !== "heif")
+    throw unavailable(new PreviewRefused("Not a JPEG, HEIC or HEIF original"));
   const key = createHash("sha256").update(bytes).digest("hex");
   let jpeg = previews.get(key);
   if (!jpeg) {
+    // Requests for the same original (already allowed by evidenceAccess above) share one decode.
+    let pending = inFlight.get(key);
+    if (!pending) {
+      pending = inTurn(() => drawPreview(bytes));
+      inFlight.set(key, pending);
+      const forget = () => inFlight.delete(key);
+      pending.then(forget, forget);
+    }
     try {
-      jpeg = await serially(() => drawPreview(bytes));
+      jpeg = await pending;
     } catch (e) {
-      console.error(
-        JSON.stringify({ category: "evidence_preview_failed", kind, format: format ?? "unknown", ...errorFacts(e) }),
-      );
-      throw new ApiError(415, "Preview unavailable; download the original", {
-        code: "PREVIEW_UNAVAILABLE",
-        format: format ?? "unknown",
-      });
+      if (e instanceof ApiError) throw e; // 503 busy: nothing is wrong with the original; retry later.
+      throw unavailable(e);
     }
     remember(key, jpeg);
   }
