@@ -5,7 +5,7 @@
 // Environment (set by the PowerShell wrapper in the child's process only; never written anywhere):
 //   STAGING_ADMIN_DATABASE_URL   administrative connection string
 //   VERCEL_TOKEN, VERCEL_PROJECT_ID, VERCEL_TEAM_ID   (unless --skip-vercel)
-// Options: --whatif --skip-vercel --allow-edit-production-scoped --allow-different-gps --rotate-role-password --accept-secret-rotation --allow-relations=schema.name,...
+// Options: --whatif --skip-vercel --allow-edit-production-scoped --allow-different-gps --rotate-role-password --accept-secret-rotation --allow-relations=schema.name,schema.fn(argtypes),...
 //          --reset-staging-schema --yes (only with --whatif or STAGING_CI=1) --preview-origin=<origin> --app-port=<port>
 //          --set KEY=VALUE (repeatable; GPS/sign-in settings Preview should use)
 import { execFileSync, spawn } from "node:child_process";
@@ -13,7 +13,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect, safeMessage } from "./staging-connect";
-import { describePlan, buildPlan } from "./staging-lib";
+import { describePlan, buildPlan, splitAllowList } from "./staging-lib";
 import { ask } from "./staging-prompt";
 import { confirmationMatches, confirmationPhrase, runSetup, type ConfirmInfo, type SetupFlags } from "./staging-setup-core";
 import { childEnv } from "./staging-state";
@@ -65,7 +65,7 @@ async function main() {
     allowNarrow: flag("allow-edit-production-scoped"),
     allowDifferentGps: flag("allow-different-gps"),
     acceptSecretRotation: flag("accept-secret-rotation"),
-    allowRelations: (option("allow-relations") ?? "").split(",").map((x) => x.trim()).filter(Boolean),
+    allowRelations: splitAllowList(option("allow-relations") ?? ""),
     rotateRolePassword: flag("rotate-role-password"),
     resetStagingSchema: flag("reset-staging-schema"),
     appPort: option("app-port"),
