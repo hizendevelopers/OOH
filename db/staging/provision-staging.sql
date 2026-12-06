@@ -44,8 +44,26 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ibvs_staging_app') THEN
     CREATE ROLE ibvs_staging_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 3;
   END IF;
-  -- Re-assert the attributes on every run (harmless when already right).
-  ALTER ROLE ibvs_staging_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 3;
+  -- Re-assert the attributes, but ONLY the ones that differ. On Supabase the administrative role is not a superuser, and
+  -- PostgreSQL refuses ALTER ROLE ... REPLICATION/BYPASSRLS/SUPERUSER (even the NO form) unless the caller holds that attribute,
+  -- so naming an attribute that is already right would fail needlessly ("permission denied to alter role").
+  DECLARE
+    r pg_roles%ROWTYPE;
+    clauses text := '';
+  BEGIN
+    SELECT * INTO r FROM pg_roles WHERE rolname = 'ibvs_staging_app';
+    IF NOT r.rolcanlogin THEN clauses := clauses || ' LOGIN'; END IF;
+    IF r.rolsuper THEN clauses := clauses || ' NOSUPERUSER'; END IF;
+    IF r.rolcreatedb THEN clauses := clauses || ' NOCREATEDB'; END IF;
+    IF r.rolcreaterole THEN clauses := clauses || ' NOCREATEROLE'; END IF;
+    IF r.rolreplication THEN clauses := clauses || ' NOREPLICATION'; END IF;
+    IF r.rolbypassrls THEN clauses := clauses || ' NOBYPASSRLS'; END IF;
+    IF r.rolinherit THEN clauses := clauses || ' NOINHERIT'; END IF;
+    IF r.rolconnlimit <> 3 THEN clauses := clauses || ' CONNECTION LIMIT 3'; END IF;
+    IF clauses <> '' THEN
+      EXECUTE 'ALTER ROLE ibvs_staging_app WITH' || clauses;
+    END IF;
+  END;
 
   -- 3. Not a member of any role, and nobody is a member of it. Only memberships of THIS role are removed.
   --    (A membership held by another role would be a production-visible change, so it stops the run instead.)

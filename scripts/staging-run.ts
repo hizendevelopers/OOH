@@ -142,7 +142,21 @@ process.on("SIGINT", () => {
   console.error("\nInterrupted. Nothing secret was printed. Re-run the same command: every step is resumable (see docs/ops/staging-isolation.md > Recovery).");
   process.exit(130);
 });
+// Postgres errors carry a detail, a hint and the PL/pgSQL position: they say which statement was refused (never the statement
+// text itself, which could hold a password verifier, so only "line N at <kind>" is taken from `where`).
+function diagnostics(error: unknown): string {
+  const e = error as { detail?: unknown; hint?: unknown; where?: unknown; code?: unknown };
+  const parts: string[] = [];
+  if (typeof e?.code === "string") parts.push(`code ${e.code}`);
+  if (typeof e?.detail === "string" && e.detail) parts.push(`detail: ${e.detail}`);
+  if (typeof e?.hint === "string" && e.hint) parts.push(`hint: ${e.hint}`);
+  if (typeof e?.where === "string") {
+    const m = /line \d+ at [A-Za-z ]+/.exec(e.where);
+    if (m) parts.push(`at: ${m[0].trim()}`);
+  }
+  return parts.length ? `\n  (${parts.join("; ")})` : "";
+}
 main().catch((error) => {
-  console.error(redact(safeMessage(error, secrets), secrets));
+  console.error(redact(safeMessage(error, secrets) + diagnostics(error), secrets));
   process.exit(1);
 });
