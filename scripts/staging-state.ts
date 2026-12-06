@@ -11,7 +11,7 @@ import { generateSecret } from "./staging-lib";
 async function restrictToCurrentUser(file: string) {
   if (process.platform === "win32") {
     const user = `${process.env.USERDOMAIN ? process.env.USERDOMAIN + "\\" : ""}${process.env.USERNAME}`;
-    const icacls = path.join(process.env.SystemRoot ?? "C:\Windows", "System32", "icacls.exe");
+    const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
     execFileSync(icacls, [file, "/inheritance:r", "/grant:r", `${user}:(F)`], { stdio: "ignore" });
   } else await chmod(file, 0o600);
 }
@@ -59,6 +59,15 @@ export async function secureRemove(file: string): Promise<boolean> {
     return false;
   }
   if (!before.isFile()) return false;
+  if (before.nlink > 1) {
+    // A hard link may point at the real state file: never overwrite its content, only drop this name.
+    try {
+      await unlink(file);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   try {
     const fh = await open(file, "r+");
     try {

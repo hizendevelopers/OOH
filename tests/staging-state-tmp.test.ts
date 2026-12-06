@@ -40,16 +40,14 @@ describe("A3: stale temporary state files", () => {
     expect((await loadState(dir))?.betterAuthSecret).toBe("k".repeat(48));
     expect(existsSync(stale)).toBe(false);
     expect(out.join("")).not.toContain("TOPSECRET");
-    // secureRemove overwrites before unlinking: a hard link to the same data sees zeros afterwards.
+    // A name that is hard-linked to other data (for example the real state file) is only unlinked, never overwritten.
     const f = path.join(dir, "x.bin");
     const hard = path.join(dir, "x.hard");
     await writeFile(f, SECRET);
     await link(f, hard);
     expect(await secureRemove(f)).toBe(true);
     expect(existsSync(f)).toBe(false);
-    const left = await readFile(hard);
-    expect(left.length).toBe(SECRET.length);
-    expect(left.every((b) => b === 0)).toBe(true);
+    expect((await readFile(hard)).toString()).toBe(SECRET);
   });
 
   it("ensureState (first run) also cleans a stale tmp", async () => {
