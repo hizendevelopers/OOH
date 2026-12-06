@@ -23,8 +23,9 @@ beforeAll(async () => {
   await migrate();
   const db = await getDb();
   await db.query("INSERT INTO organizations(id,name) VALUES($1,'Site names')", [org]);
-  // Baghdad is imported first, so it sorts first when no city is chosen.
-  for (const site of sites) {
+  // Baghdad is imported first, so it sorts first when no city is chosen. Each site gets its own creation time:
+  // inserts in quick succession can share a clock tick, and the tie would then be broken by the random id.
+  for (const [index, site] of sites.entries()) {
     const structure = randomUUID();
     await db.query("INSERT INTO billboard_structures(id,organization_id,code,city) VALUES($1,$2,$3,$4)", [
       structure,
@@ -33,8 +34,8 @@ beforeAll(async () => {
       site.city,
     ]);
     await db.query(
-      "INSERT INTO billboard_faces(id,organization_id,structure_id,code,orientation,description) VALUES($1,$2,$3,$4,'N',$5)",
-      [randomUUID(), org, structure, site.code, site.description],
+      "INSERT INTO billboard_faces(id,organization_id,structure_id,code,orientation,description,created_at) VALUES($1,$2,$3,$4,'N',$5,$6)",
+      [randomUUID(), org, structure, site.code, site.description, new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString()],
     );
   }
 });
