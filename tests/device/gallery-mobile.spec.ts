@@ -23,6 +23,17 @@ test("a gallery photo without location shows guidance, and is kept for the serve
   // A plain JPEG has no EXIF location, like a screenshot or a copy stripped by the picker.
   const jpeg = await sharp({ create: { width: 640, height: 480, channels: 3, background: "#777" } }).jpeg().toBuffer();
   await page.locator('input[type="file"]').setInputFiles({ name: "IMG_9999.jpg", mimeType: "image/jpeg", buffer: jpeg });
-  await expect(page.getByRole("status").filter({ hasText: /location|موقع/ }).first()).toBeVisible();
+  // The advisory for the front photo: still shown after the selection moves on to Wide, naming the front photo.
+  const advisory = page.getByRole("status").filter({ hasText: /This photo has no location\.|هذه الصورة لا تحتوي على موقع/ });
+  await expect(advisory).toBeVisible();
+  // Playwright's WebKit build on Windows cannot store Blobs in IndexedDB, so the photo is never saved there: the
+  // selection does not move on and the kept-for-the-server checks cannot pass. Real Safari (and Playwright WebKit on
+  // Linux/macOS) store them, so the skip is limited to WebKit on Windows, after the advisory itself was checked.
+  test.skip(
+    test.info().project.use.browserName === "webkit" && process.platform === "win32",
+    "Playwright WebKit on Windows cannot store Blobs in IndexedDB",
+  );
+  // Saved, the selection moved on to Wide, and the advisory names the front photo it is about.
+  await expect(advisory).toContainText(/Gallery photo check: Front photograph|فحص صورة المعرض: صورة أمامية/);
   await expect(page.getByText("Gallery original", { exact: false }).first()).toBeVisible();
 });
