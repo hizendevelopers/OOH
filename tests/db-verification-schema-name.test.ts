@@ -37,7 +37,7 @@ beforeAll(async () => {
   const db = await getDb();
   await db.query("INSERT INTO organizations(id,name) VALUES('d-org','d-org')");
   await provision({ name: "D Admin", email: "d-admin@qa.invalid", password, role: "admin", organizationId: "d-org" });
-  client = new Client({ auth: await createAuth(), stepUpRoute, apiRoute, request }, password);
+  client = new Client({ auth: (await createAuth()) as unknown as never, stepUpRoute, apiRoute, request }, password);
   await client.enroll("d-admin@qa.invalid");
   await applyHostedScript(pgHandle());
   await useSchema("ibvs");
