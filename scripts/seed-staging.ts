@@ -40,9 +40,9 @@ export type SeedOptions = {
   sleep?: (ms: number) => Promise<void>;
   // Called after each account is created (and again once its TOTP is enrolled); used to persist credentials incrementally.
   onCredential?: (credential: Credential, stage: "created" | "totp") => Promise<void> | void;
-  // Test hook: throws after this many accounts to simulate an interrupted run.
-  failAfterAccounts?: number;
 };
+// Test-only hooks, passed explicitly by tests; the production entry point never supplies them.
+export type SeedTestHooks = { failAfterAccounts?: number };
 export type Credential = { organization: string; role: string; email: string; password: string; totpSecret?: string; backupCodes?: string[] };
 export type SeedResult = { credentials: Credential[]; counts: Record<string, number>; evidenceBytes: number; visitsReceived: number; skippedVisits: string[] };
 
@@ -91,7 +91,7 @@ function siteCsv(prefix: string, count: number) {
 
 // Runs against whatever the application's getDb() points at. The CLI below points it at ibvs_staging as the
 // staging role; the local tests point it at a PGlite session.
-export async function runSeed(options: SeedOptions): Promise<SeedResult> {
+export async function runSeed(options: SeedOptions, testHooks: SeedTestHooks = {}): Promise<SeedResult> {
   const { getDb } = await import("../apps/web/src/server/db");
   const { provision } = await import("../apps/web/src/server/provision");
   const { importCsv, assign, inventory, assignments } = await import("../apps/web/src/server/service");
@@ -117,7 +117,7 @@ export async function runSeed(options: SeedOptions): Promise<SeedResult> {
     const credential: Credential = { organization: org, role, email: `${local}@${EMAIL_DOMAIN}`, password: pw };
     credentials.push(credential);
     await options.onCredential?.(credential, "created");
-    if (options.failAfterAccounts !== undefined && credentials.length >= options.failAfterAccounts) throw new Error("Simulated interruption");
+    if (testHooks.failAfterAccounts !== undefined && credentials.length >= testHooks.failAfterAccounts) throw new Error("Simulated interruption");
     return { id: user.id as string, name, email: `${local}@${EMAIL_DOMAIN}`, organizationId: org, role };
   };
   const adminA = await make(ORG_A, "admin", "stg-admin-1", "STAGING Administrator One");

@@ -20,8 +20,10 @@ import {
   roleSideChecks,
   stagingMigrate,
 } from "../scripts/staging-lib";
-import { confirmationMatches, projectRefFromUrl, runSetup, transportWarnings, type SetupFlags } from "../scripts/staging-setup-core";
-import { childEnv, loadState } from "../scripts/staging-state";
+import { confirmationMatches, confirmationPhrase, projectRefFromUrl, runSetup, transportWarnings, type SetupFlags } from "../scripts/staging-setup-core";
+import { ask } from "../scripts/staging-prompt";
+import { PassThrough, Writable } from "node:stream";
+import { StateCorruptError, childEnv, loadState, saveState } from "../scripts/staging-state";
 import { clientConfig } from "../scripts/staging-connect";
 import {
   SHARED_SETTINGS,
@@ -100,9 +102,9 @@ describe("item 12: the whole-database sweep", () => {
     await runProvision(pg);
     const c = conn(pg);
     await stagingMigrate(c, await buildPlan(ROOT));
-    const clean = async () => {
+    const clean = async (allowRelations?: string[]) => {
       await asRole(pg);
-      const r = await roleSideChecks(c, { emulated: true });
+      const r = await roleSideChecks(c, { emulated: true, allowRelations });
       await unRole(pg);
       return r;
     };
@@ -123,17 +125,36 @@ describe("item 12: the whole-database sweep", () => {
     const withFn = await clean();
     expect(withFn.results.find((r) => r.name.startsWith("no executable SECURITY DEFINER function"))?.status).toBe("fail");
     await pg.exec("DROP FUNCTION public.leak_fn()");
-    // A harmless SECURITY DEFINER function is reported for review, not failed.
+    // A SECURITY DEFINER function whose owner can reach ibvs FAILS even when its text never names ibvs.
     await pg.exec("CREATE FUNCTION public.harmless() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$");
-    const harmless = await clean();
-    expect(harmless.results.filter((r) => r.status === "fail")).toEqual([]);
-    expect(harmless.results.find((r) => r.name.startsWith("other executable SECURITY DEFINER"))?.status).toBe("warn");
+    const reaching = await clean();
+    expect(reaching.results.find((r) => r.name.startsWith("no executable SECURITY DEFINER function"))?.status).toBe("fail");
+    expect(reaching.results.find((r) => r.name.startsWith("no executable SECURITY DEFINER function"))?.detail).toContain("owner can reach ibvs");
+    // ... and it is allow-listed only by name through the explicit switch.
+    expect((await clean(["public.harmless"])).results.filter((r) => r.status === "fail")).toEqual([]);
     await pg.exec("DROP FUNCTION public.harmless()");
-    // A readable table that has nothing to do with ibvs is information only.
+    // A definer owned by a role that cannot reach ibvs and never mentions it is only a warning.
+    await pg.exec("CREATE ROLE plain_owner NOLOGIN; GRANT CREATE ON SCHEMA public TO plain_owner; SET ROLE plain_owner");
+    await pg.exec("CREATE FUNCTION public.benign() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$");
+    await pg.exec("RESET ROLE");
+    const benign = await clean();
+    expect(benign.results.filter((r) => r.status === "fail")).toEqual([]);
+    expect(benign.results.find((r) => r.name.startsWith("other executable SECURITY DEFINER"))?.status).toBe("warn");
+    await pg.exec("DROP FUNCTION public.benign()");
+    // Any readable table outside ibvs_staging FAILS, even one unrelated to ibvs, unless the owner allow-lists it.
     await pg.exec("CREATE TABLE public.unrelated(x int); GRANT SELECT ON public.unrelated TO PUBLIC");
-    const info = await clean();
-    expect(info.results.filter((r) => r.status === "fail")).toEqual([]);
-    expect(info.results.find((r) => r.name.startsWith("other relations in the database"))?.detail).toContain("public.unrelated");
+    const failing = await clean();
+    const rel = failing.results.find((r) => r.name.startsWith("no table, view, materialized view or foreign table"))!;
+    expect(rel.status).toBe("fail");
+    expect(rel.detail).toContain("public.unrelated");
+    const allowed = await clean(["PUBLIC.Unrelated"]);
+    expect(allowed.results.filter((r) => r.status === "fail")).toEqual([]);
+    expect(allowed.results.find((r) => r.name === "allow-listed readable relations")?.detail).toContain("public.unrelated");
+    expect((await adminSideChecks(c, { allowRelations: ["public.unrelated"] })).results.filter((r) => r.status === "fail")).toEqual([]);
+    expect((await adminSideChecks(c)).results.find((r) => r.name.startsWith("no table, view, materialized view or foreign table"))?.status).toBe("fail");
+    // The default allow-list covers PostGIS-style names without any switch.
+    await pg.exec("DROP TABLE public.unrelated; CREATE TABLE public.spatial_ref_sys(srid int); GRANT SELECT ON public.spatial_ref_sys TO PUBLIC");
+    expect((await clean()).results.filter((r) => r.status === "fail")).toEqual([]);
     await pg.close();
   }, 120000);
 });
@@ -147,6 +168,17 @@ describe("item 13: case-insensitive rewrite and guard", () => {
     expect(out).toContain("IBVS-006");
     expect(() => assertNoProductionReference("x", out)).not.toThrow();
     expect(rewriteForStaging(`SELECT 1 FROM "ibvs".t`)).toContain('"ibvs_staging".t');
+  });
+  it("rewrites names right after a dollar-quote tag and before a comment (ibvs--)", () => {
+    const out = rewriteForStaging("DO $b$ BEGIN PERFORM 1 FROM ibvs.t; END $b$; SELECT 1 FROM ibvs--note\n; SELECT $$ibvs.x$$; SELECT $tag$IBVS_APP$tag$");
+    expect(out).toContain("$b$ BEGIN PERFORM 1 FROM ibvs_staging.t");
+    expect(out).toContain("FROM ibvs_staging--note");
+    expect(out).toContain("$$ibvs_staging.x$$");
+    expect(out).toContain("$tag$ibvs_staging_app$tag$");
+    expect(() => assertNoProductionReference("x", out)).not.toThrow();
+    // Unrewritten, the guard sees the same forms.
+    for (const bad of ["SELECT $$ibvs.x$$", "SELECT 1 FROM ibvs--c", "SELECT $t$IBVS_APP$t$"]) expect(() => assertNoProductionReference("bad", bad), bad).toThrow(/production reference/);
+    expect(rewriteForStaging("-- IBVS-006 note")).toBe("-- IBVS-006 note");
   });
   it("the guard stops forms it cannot rewrite safely", () => {
     for (const bad of [`SELECT * FROM public.ibvs.t`, `SELECT * FROM "IBVS".t`, `SELECT * FROM mydb."ibvs"."t"`]) {
@@ -166,6 +198,11 @@ describe("items 5, 6: PowerShell parameters (real invocations) and the documenta
     expect(keyed.status, keyed.stderr).toBe(0);
     const combined = run("-WhatIf", "-PreviewSettings", "NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M=100;IBVS_REQUIRE_SIGN_IN=true");
     expect(combined.status, combined.stderr).toBe(0);
+    const extra = run("-WhatIf", "-AcceptSecretRotation", "-AllowReadableRelations", "public.foo,extensions.bar");
+    expect(extra.status, extra.stderr).toBe(0);
+    const badRelation = run("-WhatIf", "-AllowReadableRelations", "foo");
+    expect(badRelation.status).not.toBe(0);
+    expect(badRelation.stderr + badRelation.stdout).toMatch(/must look like schema\.name/);
     const unknown = run("-WhatIf", "-PreviewSettingKeys", "NOT_A_SETTING", "-PreviewSettingValues", "1");
     expect(unknown.status).not.toBe(0);
     expect(unknown.stderr + unknown.stdout).toMatch(/Unknown preview setting 'NOT_A_SETTING'/);
@@ -205,6 +242,28 @@ describe("item 9: child processes get an allow-listed environment", () => {
       { STAGING_DATABASE_URL: "u", NOTHING: undefined },
     );
     expect(env).toEqual({ PATH: "p", SystemRoot: "r", NODE_EXTRA_CA_CERTS: "ca", STAGING_DATABASE_URL: "u" });
+  });
+});
+
+describe("items N5, N7: typed confirmations", () => {
+  it("the reset needs a distinct phrase", () => {
+    expect(confirmationPhrase({ projectRefLast4: "mnop", action: "first-write" })).toBe("mnop");
+    expect(confirmationPhrase({ projectRefLast4: "mnop", action: "reset" })).toBe("RESET mnop");
+    expect(confirmationMatches("mnop", { projectRefLast4: "mnop", action: "reset" })).toBe(false);
+    expect(confirmationMatches("RESET mnop", { projectRefLast4: "mnop", action: "reset" })).toBe(true);
+    expect(confirmationMatches("RESET mnop", { projectRefLast4: "mnop" })).toBe(false);
+    expect(confirmationMatches("RESET", { projectRefLast4: "", action: "reset" })).toBe(true);
+  });
+  it("a closed input rejects with a clear message instead of hanging, and a typed answer resolves", async () => {
+    const sink = new Writable({ write: (_c, _e, cb) => cb() });
+    const eof = new PassThrough();
+    const pending = ask("confirm: ", eof, sink);
+    eof.end();
+    await expect(pending).rejects.toThrow(/Input ended before the confirmation was typed; nothing was changed/);
+    const typed = new PassThrough();
+    const answer = ask("confirm: ", typed, sink);
+    typed.write("mnop\n");
+    expect(await answer).toBe("mnop");
   });
 });
 
@@ -252,6 +311,16 @@ describe("item 8: GPS and sign-in settings fail closed", () => {
     expect(allowed.blockers).toEqual([]);
     expect(allowed.warnings.join("\n")).toMatch(/Preview will NOT match production/);
     expect(sharedSettingsPlan(existing, { NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M: "75" }, none).blockers).toEqual([]);
+  });
+  it("an existing Preview-only entry that is looser than production (or than true) is a blocker", () => {
+    const stale = [e("1", "NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M", ["production"], "plain", "75"), e("2", "NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M", ["preview"], "plain", "500")];
+    expect(sharedSettingsPlan(stale, {}, none).blockers.join("\n")).toMatch(/existing Preview-only entry \(500\) differs from production's readable value \(75\)/);
+    expect(sharedSettingsPlan(stale, {}, { allowDifferent: true }).warnings.join("\n")).toMatch(/Preview will NOT match production/);
+    expect(sharedSettingsPlan(stale, { NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M: "75" }, none).blockers).toEqual([]);
+    const fine = [e("1", "NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M", ["production"], "plain", "75"), e("2", "NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M", ["preview"], "plain", "75")];
+    expect(sharedSettingsPlan(fine, {}, none).blockers).toEqual([]);
+    const looseSignIn = [e("3", "IBVS_REQUIRE_SIGN_IN", ["preview"], "plain", "false")];
+    expect(sharedSettingsPlan(looseSignIn, {}, none).blockers.join("\n")).toMatch(/differs from the required value true/);
   });
   it("sign-in is required on Preview and a production value other than true is a blocker", () => {
     expect(sharedSettingsPlan([], {}, none).desired).toContainEqual({ key: "IBVS_REQUIRE_SIGN_IN", value: "true", type: "plain" });
@@ -349,6 +418,7 @@ const baseFlags = (over: Partial<SetupFlags> = {}): SetupFlags => ({
   skipVercel: false,
   allowNarrow: false,
   allowDifferentGps: false,
+  acceptSecretRotation: false,
   rotateRolePassword: false,
   resetStagingSchema: false,
   previewOrigin: "https://ibvs-staging.example.com",
@@ -452,7 +522,42 @@ describe("items 1, 7, 10, 11, 16, 23: the setup order, resumability and rotation
     // The role exists but the local record is gone: -SkipVercel must refuse instead of invalidating Preview.
     const { rm } = await import("node:fs/promises");
     await rm(path.join(h.stateDir, "secret-state"));
-    await expect(h.run(baseFlags({ skipVercel: true }), { useVercel: false })).rejects.toThrow(/no local password record/);
+    await expect(h.run(baseFlags({ skipVercel: true, acceptSecretRotation: true }), { useVercel: false })).rejects.toThrow(/no local password record/);
+    await h.pg.close();
+  }, 240000);
+
+  it("a corrupt state file stops the run before any change; a lost one with an existing secret needs -AcceptSecretRotation (N1)", async () => {
+    const h = await harness();
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(path.join(h.stateDir, "secret-state"), "{not json");
+    await expect(h.run(baseFlags())).rejects.toBeInstanceOf(StateCorruptError);
+    await expect(h.run(baseFlags())).rejects.toThrow(/unreadable or invalid.*Nothing was changed/);
+    expect(await schemaExists(h.pg)).toBe(false);
+    expect(h.lines.join("\n")).not.toContain("{not json");
+    await writeFile(path.join(h.stateDir, "secret-state"), JSON.stringify({ betterAuthSecret: "short" }));
+    await expect(h.run(baseFlags())).rejects.toBeInstanceOf(StateCorruptError);
+    const { rm } = await import("node:fs/promises");
+    await rm(path.join(h.stateDir, "secret-state"));
+    // Lost state while Vercel already holds a Preview-only secret: stop before any write.
+    h.vercel.envs.push({ id: "s1", key: "BETTER_AUTH_SECRET", target: ["preview"], type: "sensitive" });
+    await expect(h.run(baseFlags())).rejects.toThrow(/-AcceptSecretRotation/);
+    expect(h.lines.join("\n")).toMatch(/STOP: Vercel already has a Preview-only BETTER_AUTH_SECRET/);
+    expect(await schemaExists(h.pg)).toBe(false);
+    expect(await readdir(h.stateDir)).toEqual([]);
+    // The explicit flag proceeds and writes a new state.
+    await h.run(baseFlags({ acceptSecretRotation: true }));
+    expect(await loadState(h.stateDir)).toBeDefined();
+    expect(h.lines.join("\n")).toMatch(/enrolled administrator TOTP stops working/);
+    // Lost again after the seed marker exists: the marker alone also stops the run.
+    await rm(path.join(h.stateDir, "secret-state"));
+    h.vercel.envs.length = 0;
+    await expect(h.run(baseFlags())).rejects.toThrow(/-AcceptSecretRotation/);
+    expect(h.lines.join("\n")).toMatch(/STOP: the staging schema was seeded earlier/);
+    // The reset path needs no flag: the accounts and their TOTP are dropped with the schema.
+    await h.run(baseFlags({ resetStagingSchema: true }));
+    // A temporary file never survives a save.
+    await saveState(h.stateDir, { betterAuthSecret: "x".repeat(48), createdAt: "now" });
+    expect((await readdir(h.stateDir)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
     await h.pg.close();
   }, 240000);
 

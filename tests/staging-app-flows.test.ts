@@ -173,6 +173,7 @@ it("left production exactly as it was: fingerprint, rows and same-email accounts
 
 it("an interrupted seed keeps the credentials written so far, is classified partial, and recovers after a reset (audit item 10)", async () => {
   const { classifySeedState, SEED_MARKER } = await import("../scripts/seed-staging");
+  const { seedLooksComplete } = await import("../scripts/staging-setup-core");
   const c = conn(pg);
   const rebuild = async () => {
     await pg.exec("RESET ROLE; RESET search_path");
@@ -184,6 +185,7 @@ it("an interrupted seed keeps the credentials written so far, is classified part
   };
   await pg.exec(`SET ROLE ${STAGING_ROLE}; SET search_path = ibvs_staging, extensions, public`);
   expect((await classifySeedState(c)).state).toBe("partial"); // seeded above, but the setup has not recorded the marker
+  expect(await seedLooksComplete(c)).toBe(true); // the counts prove it finished, so the setup repairs a missing marker (N6)
   await pg.exec("RESET ROLE; RESET search_path");
   await pg.exec(`INSERT INTO ibvs_staging.schema_migrations(name) VALUES('${SEED_MARKER}')`);
   await pg.exec(`SET ROLE ${STAGING_ROLE}; SET search_path = ibvs_staging, extensions, public`);
@@ -193,10 +195,11 @@ it("an interrupted seed keeps the credentials written so far, is classified part
   expect((await classifySeedState(c)).state).toBe("empty");
   const written: string[] = [];
   await expect(
-    runSeed({ sitesA: 2, sitesB: 1, visits: 0, enrolTotp: false, sleep: async () => {}, failAfterAccounts: 2, onCredential: (cred) => void written.push(cred.email) }),
+    runSeed({ sitesA: 2, sitesB: 1, visits: 0, enrolTotp: false, sleep: async () => {}, onCredential: (cred) => void written.push(cred.email) }, { failAfterAccounts: 2 }),
   ).rejects.toThrow("Simulated interruption");
   expect(written).toHaveLength(2); // persisted as each account was created
   expect(await classifySeedState(c)).toMatchObject({ state: "partial", users: 2 });
+  expect(await seedLooksComplete(c)).toBe(false); // an interrupted seed is not mistaken for a finished one
   // Recovery: reset, then a complete seed.
   await rebuild();
   const again = await runSeed({ sitesA: 2, sitesB: 1, visits: 0, enrolTotp: false, sleep: async () => {} });

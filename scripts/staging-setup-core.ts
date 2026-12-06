@@ -25,7 +25,7 @@ import {
   stagingMigrate,
   type Conn,
 } from "./staging-lib";
-import { ensureState, loadState, saveState, type SecretState } from "./staging-state";
+import { StateCorruptError, ensureState, loadState, saveState, type SecretState } from "./staging-state";
 import { buildStagingUrl, describeTarget, planVercelEnv, sharedSettingsPlan, validatePreviewOrigin, verifyNarrowed, type Desired, type VercelLike } from "./staging-vercel";
 
 export type SetupFlags = {
@@ -33,6 +33,9 @@ export type SetupFlags = {
   skipVercel: boolean;
   allowNarrow: boolean;
   allowDifferentGps: boolean;
+  acceptSecretRotation: boolean;
+  // Extra schema.name relations the whole-database sweep may treat as harmless (reviewed by the owner).
+  allowRelations?: string[];
   rotateRolePassword: boolean;
   resetStagingSchema: boolean;
   appPort?: string;
@@ -66,9 +69,23 @@ export function projectRefFromUrl(adminUrl: string) {
   return fromUser || fromHost;
 }
 // The owner types the last four characters of the project reference, or YES when the URL carries no reference.
-export function confirmationMatches(answer: string, info: Pick<ConfirmInfo, "projectRefLast4">) {
-  const typed = answer.trim();
-  return info.projectRefLast4 ? typed === info.projectRefLast4 : typed === "YES";
+// The reset needs a different phrase, so a habitual answer to the first prompt cannot drop the schema: "RESET <last4>"
+// (or just RESET when the URL carries no project reference).
+export function confirmationPhrase(info: Pick<ConfirmInfo, "projectRefLast4" | "action">) {
+  if (info.action === "reset") return info.projectRefLast4 ? `RESET ${info.projectRefLast4}` : "RESET";
+  return info.projectRefLast4 ? info.projectRefLast4 : "YES";
+}
+export function confirmationMatches(answer: string, info: Pick<ConfirmInfo, "projectRefLast4"> & { action?: ConfirmInfo["action"] }) {
+  return answer.trim() === confirmationPhrase({ projectRefLast4: info.projectRefLast4, action: info.action ?? "first-write" });
+}
+// Things that depend on the BETTER_AUTH_SECRET which the lost local state used to hold.
+async function secretDependents(ac: Conn, vercelEnvs: { key: string; target: string[] }[]) {
+  const reasons: string[] = [];
+  if (vercelEnvs.some((e) => e.key === "BETTER_AUTH_SECRET" && e.target.length === 1 && e.target[0] === "preview")) reasons.push("Vercel already has a Preview-only BETTER_AUTH_SECRET whose value cannot be read back");
+  const has = async (rel: string) => (await ac.query("SELECT to_regclass($1) IS NOT NULL AS present", [rel])).rows[0].present as boolean;
+  if ((await has(`${STAGING_SCHEMA}.schema_migrations`)) && (await ac.query(`SELECT 1 FROM ${STAGING_SCHEMA}.schema_migrations WHERE name='seed:synthetic-v1'`)).rows.length) reasons.push("the staging schema was seeded earlier");
+  if ((await has(`${STAGING_SCHEMA}."twoFactor"`)) && Number((await ac.query(`SELECT count(*)::int n FROM ${STAGING_SCHEMA}."twoFactor"`)).rows[0].n) > 0) reasons.push("administrator TOTP is enrolled in the staging schema");
+  return reasons;
 }
 export function transportWarnings(adminUrl: string) {
   const host = new URL(adminUrl).hostname;
@@ -108,9 +125,11 @@ export async function runSetup(deps: SetupDeps): Promise<StepResult[]> {
 
   // Full Vercel plan BEFORE any database change.
   let vercelNames: { project: string; team: string } | undefined;
+  let vercelEnvs: Awaited<ReturnType<VercelLike["list"]>> = [];
   if (vercel) {
     vercelNames = await vercel.names();
     const existing = await vercel.list();
+    vercelEnvs = existing;
     say(`Vercel: token accepted for project "${vercelNames.project}" (team ${vercelNames.team}); ${existing.length} entries visible (names and targets only are used)`);
     const { desired, blockers, manual } = vercelDesired(existing, deps, "placeholder");
     const plan = planVercelEnv(existing, desired, { allowNarrow: flags.allowNarrow });
@@ -124,6 +143,16 @@ export async function runSetup(deps: SetupDeps): Promise<StepResult[]> {
       throw new Error("Vercel plan has blockers; NOTHING in the database was changed. Resolve the items above, then re-run.");
     }
     record("vercel plan", true, `${plan.actions.length} action(s)`);
+  }
+  // Lost or corrupt local state: never silently create a new secret.
+  const stored = await loadState(deps.stateDir); // throws StateCorruptError (no content) when the file is present but invalid
+  if (!stored && !flags.resetStagingSchema) {
+    const reasons = await secretDependents(ac, vercelEnvs);
+    if (reasons.length && !flags.acceptSecretRotation) {
+      for (const r of reasons) say("  STOP: " + r);
+      throw new Error("The local secret state (.local/staging/secret-state) is missing, but a new BETTER_AUTH_SECRET would replace one that is in use. Enrolled administrator TOTP would stop working. Restore the file, or re-run with -AcceptSecretRotation (or -ResetStagingSchema to rebuild the staging schema and its accounts). Nothing was changed.");
+    }
+    if (reasons.length) say("WARNING: -AcceptSecretRotation: a new BETTER_AUTH_SECRET will be created and stored in Vercel; enrolled administrator TOTP stops working.");
   }
   if (flags.whatif) {
     say("\n-WhatIf: nothing was changed.");
@@ -187,7 +216,7 @@ export async function runSetup(deps: SetupDeps): Promise<StepResult[]> {
 
   // d. inspection ------------------------------------------------------------------------------------------
   step("d", "Effective-privilege inspection (admin side, then the role's own session)");
-  const adminChecks = await adminSideChecks(ac);
+  const adminChecks = await adminSideChecks(ac, { allowRelations: flags.allowRelations });
   say(renderReport(adminChecks));
   record("admin-side inspection", !adminChecks.failed, JSON.stringify(adminChecks.counts()));
   if (adminChecks.failed) throw new Error("Admin-side isolation inspection failed; nothing was seeded or published");
@@ -195,7 +224,7 @@ export async function runSetup(deps: SetupDeps): Promise<StepResult[]> {
   deps.addSecret(stagingUrl);
   const role = await deps.openRole(stagingUrl);
   try {
-    const roleChecks = await roleSideChecks(role.conn, { emulated: deps.roleEmulated });
+    const roleChecks = await roleSideChecks(role.conn, { emulated: deps.roleEmulated, allowRelations: flags.allowRelations });
     say(renderReport(roleChecks));
     record("role-side inspection", !roleChecks.failed, JSON.stringify(roleChecks.counts()));
     if (roleChecks.failed) throw new Error("Role-side isolation inspection failed; nothing was seeded or published");
@@ -240,7 +269,11 @@ export async function runSetup(deps: SetupDeps): Promise<StepResult[]> {
   const credentialsFile = path.join(deps.stateDir, "credentials.txt");
   const code = await deps.seed({ stagingUrl, credentialsFile, betterAuthSecret: next.betterAuthSecret });
   if (code === 3) say("Already seeded earlier; nothing changed.");
-  else if (code === 4) {
+  else if (code === 4 && (await seedLooksComplete(ac))) {
+    // The seed finished earlier but the marker write was interrupted: the account and TOTP counts prove completion.
+    await ac.exec(`INSERT INTO ${STAGING_SCHEMA}.schema_migrations(name) VALUES('seed:synthetic-v1') ON CONFLICT DO NOTHING`);
+    say("The earlier seed had finished (account counts verified); the completion marker was recorded now.");
+  } else if (code === 4) {
     record("seed", false, "partially seeded earlier");
     throw new Error("The staging schema holds a partial seed from an earlier run. Nothing was changed. Re-run with -ResetStagingSchema to rebuild ONLY ibvs_staging (see docs/ops/staging-isolation.md > Recovery).");
   } else if (code !== 0) throw new Error(`Seeding failed (exit ${code}). Accounts created so far are in the credentials file; re-run with -ResetStagingSchema to start the staging schema again.`);
@@ -254,6 +287,21 @@ export async function runSetup(deps: SetupDeps): Promise<StepResult[]> {
   say(`Credentials for the synthetic accounts: ${credentialsFile}`);
   say("Point the stable Preview alias at the Preview branch (Vercel > Domains), then redeploy that branch.");
   return results;
+}
+
+// A finished seed leaves exactly the seven synthetic accounts, TOTP for the three administrators, sites and assignments.
+export async function seedLooksComplete(ac: Conn) {
+  try {
+    const q = async (sql: string) => Number((await ac.query(sql)).rows[0].n);
+    return (
+      (await q(`SELECT count(*)::int n FROM ${STAGING_SCHEMA}."user" WHERE email LIKE '%@staging.ibvs.invalid'`)) === 7 &&
+      (await q(`SELECT count(*)::int n FROM ${STAGING_SCHEMA}."twoFactor"`)) >= 3 &&
+      (await q(`SELECT count(*)::int n FROM ${STAGING_SCHEMA}.billboard_faces`)) > 0 &&
+      (await q(`SELECT count(*)::int n FROM ${STAGING_SCHEMA}.assignments`)) > 0
+    );
+  } catch {
+    return false;
+  }
 }
 
 // The Preview-only entries this run wants, plus blockers found by the GPS/sign-in handling.
@@ -273,4 +321,4 @@ function vercelDesired(existing: Awaited<ReturnType<VercelLike["list"]>>, deps: 
   return { desired, blockers: [...shared.blockers], manual: [] as string[] };
 }
 
-export { loadState };
+export { loadState, StateCorruptError };

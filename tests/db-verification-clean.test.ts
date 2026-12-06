@@ -57,7 +57,7 @@ describe("(a1) clean 001-021 install by the portable runner, default schema", ()
       cwd: ROOT,
       encoding: "utf8",
       // Only what node needs, plus the throwaway local database. No DATABASE_URL, no env file loader.
-      env: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "", TEMP: process.env.TEMP ?? "", IBVS_LOCAL_DB: dir },
+      env: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "", TEMP: process.env.TEMP ?? "", IBVS_LOCAL_DB: dir } as unknown as NodeJS.ProcessEnv,
     });
     expect({ status: run.status, stdout: run.stdout.trim(), stderr: run.stderr.trim() }).toEqual({
       status: 0,
@@ -113,7 +113,7 @@ describe("(a2) clean install in the hosted shape (ibvs schema, ibvs_app, supabas
       await db.query("INSERT INTO billboard_faces(id,organization_id,structure_id,code,orientation,description,is_test) VALUES($1,$2,'a-st',$3,'N','A face',false)", [id, org, `AF-${i}`]);
       faceIds.push(id);
     }
-    client = new Client({ auth: await createAuth(), stepUpRoute, apiRoute, request }, password);
+    client = new Client({ auth: (await createAuth()) as unknown as never, stepUpRoute, apiRoute, request }, password);
     await client.enroll("a-admin@qa.invalid");
     await pgHandle().exec("SET ROLE ibvs_app");
     clock.start();

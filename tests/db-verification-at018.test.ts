@@ -47,7 +47,7 @@ beforeAll(async () => {
     await db.query("INSERT INTO billboard_faces(id,organization_id,structure_id,code,orientation,description,is_test) VALUES($1,$2,'c-st',$3,'N','C face',false)", [id, org, `CF-${i}`]);
     faceIds.push(id);
   }
-  client = new Client({ auth: await createAuth(), stepUpRoute, apiRoute, request }, password);
+  client = new Client({ auth: (await createAuth()) as unknown as never, stepUpRoute, apiRoute, request }, password);
   await client.enroll("c-admin@qa.invalid");
   await pgHandle().exec("SET ROLE ibvs_app");
   clock.start();

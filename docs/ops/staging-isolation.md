@@ -39,7 +39,9 @@ Switches:
 | `-AllowDifferentGpsSettings` | permit values that differ from production's readable ones (loud warning; default OFF) |
 | `-AllowEditProductionScopedEntries` | section 5; default OFF |
 | `-RotateRolePassword` | rotate the staging role password now and update Vercel in the same run |
-| `-ResetStagingSchema` | recovery (section 11): drops and rebuilds ONLY `ibvs_staging` after a typed confirmation |
+| `-ResetStagingSchema` | recovery (section 11): drops and rebuilds ONLY `ibvs_staging`. It needs its own typed phrase, `RESET <last 4 characters of the project ref>` (just `RESET` when the URL carries no ref), different from the first-write answer |
+| `-AcceptSecretRotation` | needed only when `.local/staging/secret-state` is missing while something depends on it (see "Lost or corrupt local state" below). Default OFF |
+| `-AllowReadableRelations` | `schema.name` list (array or comma separated) of tables, views or functions outside `ibvs_staging` that the staging role may read, after you reviewed them; see the sweep below. PostGIS objects (`spatial_ref_sys`, `geometry_columns`, `geography_columns`, `pg_stat_statements*`) are allowed by default |
 
 The run is idempotent and resumable: re-run the same command at any time. Ctrl+C is safe: the run prints that it was
 interrupted, nothing secret is printed, and every step below is re-runnable (section 11 lists the state each step leaves).
@@ -61,7 +63,18 @@ password. It is created with a current-user-only ACL (`%SystemRoot%\System32\ica
 or logged, and is written **before** a value is used anywhere, so a failed run cannot lose a secret that was already used. A
 re-run reuses it. If you delete it while the role exists, a run with Vercel enabled rotates the password and the secret and
 updates Vercel in the same run; `-SkipVercel` refuses instead of leaving Preview with a stale password. Treat the file like the
-credentials themselves and delete it when the staging environment is retired.
+credentials themselves and delete it when the staging environment is retired. It is written to a temporary file with the same
+restricted ACL and renamed into place, so an interruption never leaves a truncated file.
+
+**Lost or corrupt local state.** A file that exists but is unreadable or invalid (not JSON, no valid secret) stops the run
+before any change with a message that never shows its content: restore it from a backup, or move it aside. A missing file is
+fine on a first run. If it is missing while a new secret would replace one in use (Vercel already has a Preview-only
+`BETTER_AUTH_SECRET`, the staging schema carries the `seed:synthetic-v1` marker, or administrator TOTP is enrolled in it), the
+run STOPS before any write and lists the reasons: enrolled administrator TOTP would stop working with a new secret. Re-run with
+`-AcceptSecretRotation` to accept that, or with `-ResetStagingSchema`, which drops the accounts and their TOTP anyway.
+
+**If the confirmation prompt gets no input** (closed stdin, Ctrl+D) the run exits non-zero with "Input ended before the
+confirmation was typed; nothing was changed", and the PowerShell wrapper exits non-zero too.
 
 **TLS.** `staging-setup.ps1` sets `NODE_EXTRA_CA_CERTS` to `db\certs\supabase-ca.crt` when it is not already set (checked to
 exist), and restores the previous value afterwards. Certificate verification is never disabled (`rejectUnauthorized` stays
@@ -266,7 +279,7 @@ Preview to inherit them again), and remove `.local/staging/credentials.txt` and 
 
 ## 10. What local tests prove, and what they cannot
 
-Tests (`tests/staging-isolation.test.ts`, `staging-app-flows.test.ts`, `staging-kit.test.ts`) run on PGlite with a
+Tests (`tests/staging-isolation.test.ts`, `staging-app-flows.test.ts`, `staging-kit.test.ts`, `staging-audit.test.ts`) run on PGlite with a
 production-like `ibvs` (clean install + `db/supabase.sql`, with rows that share ids and emails with staging).
 Proven locally: rewrite completeness, provisioning does not alter `ibvs` and is idempotent, the migrate fingerprint guard
 and rollback, privilege parity with `ibvs_app`, every `has_*_privilege` check, destructive attempts all fail with permission
@@ -305,9 +318,13 @@ Vercel in the same run) or use `-RotateRolePassword`; an enrolled authenticator 
   order and proves provisioning succeeds and the fingerprint is unchanged.
 * The PostgreSQL 16+ ADMIN OPTION membership the creating admin receives on the new role (INHERIT and SET false) is ignored;
   any other membership still fails.
-* Whole-database sweep (role side and admin side): readable relations outside `ibvs_staging`, views over `ibvs` relations (direct or
-  through other views, FAIL unless `security_invoker`), executable SECURITY DEFINER functions (FAIL when the definition mentions
-  `ibvs`, otherwise listed with owner for review).
+* Whole-database sweep (role side and admin side), now strict: ANY table, view, materialized view or foreign table outside
+  `ibvs_staging` that the role can read or write FAILS, unless it is extension-owned, a catalog object, on the default PostGIS
+  allow-list, or named by you with `-AllowReadableRelations schema.name` (the report then lists it as INFO). Views over `ibvs`
+  relations (direct or through other views) FAIL unless `security_invoker`. An executable SECURITY DEFINER function FAILS when its
+  definition mentions `ibvs` OR its owner can reach `ibvs` (any superuser-owned or `postgres`-owned definer qualifies, so review and
+  allow-list the ones you know are harmless); definers whose owner cannot reach `ibvs` are a warning. On a first real run, if the
+  sweep names something normal in `public`, review it, then add it with `-AllowReadableRelations` and re-run.
 * Rewrite and guard are case-insensitive; forms that cannot be rewritten safely (`public.ibvs.t`, `"IBVS"`) stop the run. Migrations
   run as the administrative role (a dedicated migration role without rights on `ibvs` was not adopted: it would need object-owner
   privileges for the grants and extension steps); the compensating controls are the text guard, the `SET LOCAL search_path` and the

@@ -48,6 +48,12 @@
   Narrow overlapping entries scoped Production+Preview to Production only (target-only edit). Default OFF.
 .PARAMETER RotateRolePassword
   Rotate the staging role password now (the Preview DATABASE_URL is updated in the same run unless -SkipVercel).
+.PARAMETER AcceptSecretRotation
+  Needed only when .local\staging\secret-state is missing while a Preview BETTER_AUTH_SECRET, a seeded staging schema or
+  enrolled administrator TOTP already exists: a new secret is created and enrolled TOTP stops working. Default OFF.
+.PARAMETER AllowReadableRelations
+  schema.name list (array or comma separated) of tables/views/functions outside ibvs_staging that the staging role may
+  read, reviewed by you, so the whole-database sweep does not fail on them. PostGIS objects are already allowed.
 .PARAMETER ResetStagingSchema
   Recovery from a partial seed: drops and rebuilds ONLY schema ibvs_staging after a typed confirmation.
 .PARAMETER Yes
@@ -71,6 +77,8 @@ param(
   [switch]$AllowEditProductionScopedEntries,
   [switch]$RotateRolePassword,
   [switch]$ResetStagingSchema,
+  [switch]$AcceptSecretRotation,
+  [string[]]$AllowReadableRelations = @(),
   [switch]$Yes
 )
 $ErrorActionPreference = 'Stop'
@@ -116,6 +124,10 @@ if ($AllowEditProductionScopedEntries) { $nodeArgs += '--allow-edit-production-s
 if ($AllowDifferentGpsSettings) { $nodeArgs += '--allow-different-gps' }
 if ($RotateRolePassword) { $nodeArgs += '--rotate-role-password' }
 if ($ResetStagingSchema) { $nodeArgs += '--reset-staging-schema' }
+if ($AcceptSecretRotation) { $nodeArgs += '--accept-secret-rotation' }
+$relations = @($AllowReadableRelations | ForEach-Object { $_ -split ',' } | Where-Object { $_.Trim() })
+foreach ($r in $relations) { if ($r -notmatch '^[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*$') { throw "-AllowReadableRelations entries must look like schema.name (got '$r')." } }
+if ($relations.Count) { $nodeArgs += "--allow-relations=$($relations -join ',')" }
 if ($PreviewOrigin) { $nodeArgs += "--preview-origin=$PreviewOrigin" }
 if ($AppPort) { $nodeArgs += "--app-port=$AppPort" }
 foreach ($pair in $settingPairs) { $nodeArgs += '--set'; $nodeArgs += $pair }

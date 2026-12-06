@@ -123,7 +123,11 @@ export function sharedSettingsPlan(existing: VercelEnv[], supplied: Record<strin
       continue;
     }
     if (own) {
+      // An existing Preview-only entry must not be looser than production (or than true for sign-in): a stale value left
+      // by an earlier run is caught here, whether or not production's value is readable.
+      const expected = readable ?? (key === "IBVS_REQUIRE_SIGN_IN" ? "true" : undefined);
       if (given !== undefined) out.desired.push({ key, value: given, type: "plain" });
+      else if (own.value !== undefined && expected !== undefined && own.value !== expected) differ(key, `the existing Preview-only entry (${own.value}) differs from ${readable !== undefined ? "production's readable value" : "the required value true"} (${expected})`);
       continue;
     }
     if (given !== undefined) {

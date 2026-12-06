@@ -2,7 +2,7 @@
 // kept in a git-ignored, user-only file so a re-run (or a run that failed halfway) reuses the SAME values instead of
 // creating new ones. The contents are never printed or logged.
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { generateSecret } from "./staging-lib";
 
@@ -21,19 +21,36 @@ export async function createRestrictedFile(file: string) {
 export type SecretState = { betterAuthSecret: string; rolePassword?: string; createdAt: string };
 export const stateFile = (stateDir: string) => path.join(stateDir, "secret-state");
 
-export async function loadState(stateDir: string): Promise<SecretState | undefined> {
-  try {
-    const parsed = JSON.parse(await readFile(stateFile(stateDir), "utf8")) as SecretState;
-    if (typeof parsed.betterAuthSecret === "string" && parsed.betterAuthSecret.length >= 32) return parsed;
-  } catch {
-    /* missing or unreadable: treated as no state */
+export class StateCorruptError extends Error {
+  constructor() {
+    super("The protected local state file .local/staging/secret-state exists but is unreadable or invalid. Refusing to continue: a new secret would break enrolled authenticators and the Preview password. Restore the file from a backup, or (only if you accept that) move it aside and re-run with -AcceptSecretRotation. Nothing was changed.");
   }
-  return undefined;
 }
+// Missing file: undefined. Present but unreadable, not JSON, or lacking a valid secret: StateCorruptError (never the content).
+export async function loadState(stateDir: string): Promise<SecretState | undefined> {
+  let text: string;
+  try {
+    text = await readFile(stateFile(stateDir), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new StateCorruptError();
+  }
+  try {
+    const parsed = JSON.parse(text) as SecretState;
+    if (typeof parsed.betterAuthSecret === "string" && parsed.betterAuthSecret.length >= 32 && (parsed.rolePassword === undefined || typeof parsed.rolePassword === "string")) return parsed;
+  } catch {
+    /* falls through */
+  }
+  throw new StateCorruptError();
+}
+// Written to a temporary file (same restricted ACL) and renamed over the target, so an interruption never leaves a
+// truncated state file.
 export async function saveState(stateDir: string, state: SecretState) {
   const file = stateFile(stateDir);
-  await createRestrictedFile(file);
-  await writeFile(file, JSON.stringify(state), { mode: 0o600 });
+  const temp = `${file}.${process.pid}.tmp`;
+  await createRestrictedFile(temp);
+  await writeFile(temp, JSON.stringify(state), { mode: 0o600 });
+  await rename(temp, file);
 }
 // Returns the stored state, creating it (with a new BETTER_AUTH_SECRET) when absent. The new state is saved BEFORE it
 // is used anywhere, so no later failure can lose a secret that was already used.

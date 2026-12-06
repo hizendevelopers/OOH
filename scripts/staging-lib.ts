@@ -28,7 +28,10 @@ const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 // ---------------------------------------------------------------------------------------------
 // 1. Rewriting production migrations for staging (the production files are never edited).
 // ---------------------------------------------------------------------------------------------
-const NOT_AFTER = String.raw`(?<![\w.@$-])`;
+// A preceding `$` is allowed so that text right after a dollar-quote tag ($tag$ibvs.t) is rewritten and guarded.
+const NOT_AFTER = String.raw`(?<![\w.@-])`;
+// A single hyphen after the name (IBVS-006) is not a SQL token; a double hyphen starts a comment, so ibvs-- is a reference.
+const NOT_BEFORE = String.raw`(?![\w"]|-(?!-))`;
 // Every hardcoded reference to the production role or schema becomes the staging one.
 // Unquoted identifiers fold to lower case in PostgreSQL, so IBVS. and Ibvs_App are the same objects: matching is
 // case-insensitive. The text is rewritten wherever it occurs, including inside dollar-quoted bodies and string
@@ -37,13 +40,13 @@ export function rewriteForStaging(sql: string): string {
   return sql
     .replace(/\bibvs_app\b/gi, STAGING_ROLE)
     .replace(new RegExp(`${NOT_AFTER}"ibvs"(?!\\w)`, "g"), `"${STAGING_SCHEMA}"`)
-    .replace(new RegExp(`${NOT_AFTER}ibvs(?![\\w"-])`, "gi"), STAGING_SCHEMA);
+    .replace(new RegExp(`${NOT_AFTER}ibvs${NOT_BEFORE}`, "gi"), STAGING_SCHEMA);
 }
 // Defence in depth: after rewriting, no standalone production name may remain.
 export function productionReferences(sql: string): string[] {
   // Standalone names (any case, quoted or not), the production role, and database-qualified forms such as
   // public.ibvs.t or "db"."ibvs"."t", which cannot be rewritten safely and therefore stop the run.
-  const found = sql.match(new RegExp(`(${NOT_AFTER}"?ibvs"?(?![\\w"-])|\\bibvs_app\\b|[\\w"]\\."?ibvs"?\\.(?=["\\w]))`, "gi")) ?? [];
+  const found = sql.match(new RegExp(`(${NOT_AFTER}"?ibvs"?${NOT_BEFORE}|\\bibvs_app\\b|[\\w"]\\."?ibvs"?\\.(?=["\\w]))`, "gi")) ?? [];
   return found;
 }
 export function assertNoProductionReference(name: string, sql: string) {
@@ -352,7 +355,11 @@ export async function inspectProductionAccess(conn: Conn, subject: string, c: Ch
 // Sweeps the whole database for ways the role could reach ibvs data indirectly: relations outside ibvs_staging it can
 // read or write, views (directly or through other views) built on ibvs relations, and SECURITY DEFINER functions it
 // can execute. Extension-owned objects and system schemas are excluded.
-export async function inspectDatabaseSweep(conn: Conn, subject: string, c: Checks, group: string) {
+// Readable objects that are normal on Supabase with PostGIS; extension-owned objects are excluded anyway, this list is the
+// belt-and-braces default. The owner can add names (schema.name) with -AllowReadableRelations.
+export const DEFAULT_SWEEP_ALLOW = ["public.spatial_ref_sys", "public.geometry_columns", "public.geography_columns", "extensions.spatial_ref_sys", "extensions.geometry_columns", "extensions.geography_columns", "extensions.pg_stat_statements", "extensions.pg_stat_statements_info"];
+export async function inspectDatabaseSweep(conn: Conn, subject: string, c: Checks, group: string, extraAllow: string[] = []) {
+  const allow = new Set([...DEFAULT_SWEEP_ALLOW, ...extraAllow].map((x) => x.toLowerCase()));
   const outside = `c.relnamespace<>(SELECT oid FROM pg_namespace WHERE nspname='${STAGING_SCHEMA}') AND c.relnamespace<>${NS}
     AND c.relnamespace NOT IN (SELECT oid FROM pg_namespace WHERE nspname IN ('pg_catalog','information_schema') OR nspname LIKE 'pg\\_toast%' OR nspname LIKE 'pg\\_temp%')
     AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid='pg_class'::regclass AND e.objid=c.oid AND e.deptype='e')`;
@@ -370,13 +377,17 @@ export async function inspectDatabaseSweep(conn: Conn, subject: string, c: Check
     [subject],
   );
   c.zero(group, "no view outside ibvs/ibvs_staging that exposes ibvs data (direct or through other views) is readable", exposing.n, exposing.names);
-  const relations = await agg(
-    conn,
-    `SELECT count(*)::int n, (array_agg(n.nspname||'.'||c.relname ORDER BY c.relname))[1:8] names FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE ${outside} AND c.relkind IN ('r','p','v','m','f') AND has_table_privilege($1::name, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')`,
-    [subject],
-  );
-  c.add(group, "other relations in the database the role can read or write", "info", relations.n ? `${relations.n}: ${relations.names.join(", ")} (none derive from ibvs, see the check above)` : "none");
+  const relationRows = (
+    await conn.query(
+      `SELECT n.nspname||'.'||c.relname AS name, c.relkind AS kind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE ${outside} AND c.relkind IN ('r','p','v','m','f') AND has_table_privilege($1::name, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') ORDER BY 1`,
+      [subject],
+    )
+  ).rows;
+  const unlisted = relationRows.filter((r) => !allow.has(String(r.name).toLowerCase()));
+  const listed = relationRows.filter((r) => allow.has(String(r.name).toLowerCase()));
+  c.zero(group, "no table, view, materialized view or foreign table outside ibvs_staging is readable or writable (unless allow-listed with -AllowReadableRelations)", unlisted.length, unlisted.slice(0, 8).map((r) => `${r.name} [${r.kind}]`));
+  c.add(group, "allow-listed readable relations", "info", listed.length ? listed.map((r) => r.name).join(", ") : "none");
   const seqs = await agg(
     conn,
     `SELECT count(*)::int n, (array_agg(n.nspname||'.'||c.relname ORDER BY c.relname))[1:8] names FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -396,10 +407,11 @@ export async function inspectDatabaseSweep(conn: Conn, subject: string, c: Check
       [subject],
     )
   ).rows;
-  const bad = definers.filter((d) => d.mentions);
-  c.zero(group, "no executable SECURITY DEFINER function whose definition refers to ibvs", bad.length, bad.map((d) => `${d.fn} (owner ${d.owner})`));
-  const others = definers.filter((d) => !d.mentions);
-  c.add(group, "other executable SECURITY DEFINER functions (review)", others.length ? "warn" : "pass", others.length ? others.slice(0, 8).map((d) => `${d.fn} owner ${d.owner}${d.owner_reaches ? " (owner can reach ibvs)" : ""}`).join("; ") : "none");
+  const reviewed = definers.filter((d) => !allow.has(String(d.fn).toLowerCase()));
+  const bad = reviewed.filter((d) => d.mentions || d.owner_reaches);
+  c.zero(group, "no executable SECURITY DEFINER function that refers to ibvs or whose owner can reach ibvs (unless allow-listed)", bad.length, bad.map((d) => `${d.fn} (owner ${d.owner}${d.mentions ? ", refers to ibvs" : ", owner can reach ibvs"})`));
+  const others = reviewed.filter((d) => !d.mentions && !d.owner_reaches);
+  c.add(group, "other executable SECURITY DEFINER functions (review)", others.length ? "warn" : "pass", others.length ? others.slice(0, 8).map((d) => `${d.fn} owner ${d.owner}`).join("; ") : "none");
 }
 
 const tokens = (searchPath: string) => searchPath.split(",").map((t) => t.trim().replace(/^"|"$/g, ""));
@@ -564,7 +576,7 @@ export async function inspectResidual(conn: Conn, subject: string, c: Checks, gr
 }
 
 // Role-side checks: run on the role's OWN session. Read-only; identity and effective privileges.
-export async function roleSideChecks(conn: Conn, options: { emulated?: boolean } = {}): Promise<Checks> {
+export async function roleSideChecks(conn: Conn, options: { emulated?: boolean; allowRelations?: string[] } = {}): Promise<Checks> {
   const c = new Checks();
   const [id] = (await conn.query("SELECT current_user AS cu, session_user AS su, current_database() AS db, current_setting('search_path') AS sp")).rows;
   if (id.cu !== STAGING_ROLE) throw new Error(`Refusing: connected as ${id.cu}, not ${STAGING_ROLE}`);
@@ -575,7 +587,7 @@ export async function roleSideChecks(conn: Conn, options: { emulated?: boolean }
   c.ok("identity", "effective search_path of this session contains no ibvs", !tokens(id.sp).includes(PRODUCTION_SCHEMA), `search_path=${id.sp}`);
   await inspectRole(conn, id.cu, c, "role attributes and settings");
   await inspectProductionAccess(conn, id.cu, c, "production schema ibvs (own session)");
-  await inspectDatabaseSweep(conn, id.cu, c, "database-wide sweep (indirect paths to ibvs)");
+  await inspectDatabaseSweep(conn, id.cu, c, "database-wide sweep (indirect paths to ibvs)", options.allowRelations);
   await inspectStagingAccess(conn, id.cu, c, "staging schema ibvs_staging");
   await inspectResidual(conn, id.cu, c, "residual access (explained in docs)");
   return c;
@@ -583,14 +595,14 @@ export async function roleSideChecks(conn: Conn, options: { emulated?: boolean }
 
 // Admin-side checks: the same effective-privilege functions evaluated FOR the role, plus the Supabase API
 // roles, PUBLIC and Data API exposure. Read-only catalog queries.
-export async function adminSideChecks(conn: Conn): Promise<Checks> {
+export async function adminSideChecks(conn: Conn, options: { allowRelations?: string[] } = {}): Promise<Checks> {
   const c = new Checks();
   const [id] = (await conn.query("SELECT current_user AS cu, current_database() AS db")).rows;
   if ([STAGING_ROLE, PRODUCTION_ROLE].includes(id.cu)) throw new Error(`Run the admin check as the administrative role, not ${id.cu}`);
   c.add("identity", "administrative role", "info", `${id.cu} on database ${id.db}`);
   await inspectRole(conn, STAGING_ROLE, c, "role attributes and settings");
   await inspectProductionAccess(conn, STAGING_ROLE, c, `production schema ibvs (evaluated for ${STAGING_ROLE})`);
-  await inspectDatabaseSweep(conn, STAGING_ROLE, c, "database-wide sweep (indirect paths to ibvs)");
+  await inspectDatabaseSweep(conn, STAGING_ROLE, c, "database-wide sweep (indirect paths to ibvs)", options.allowRelations);
   await inspectStagingAccess(conn, STAGING_ROLE, c, "staging schema ibvs_staging");
   const group = "API roles, PUBLIC and Data API exposure";
   const pubAcl = await agg(
