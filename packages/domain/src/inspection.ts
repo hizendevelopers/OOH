@@ -3,6 +3,12 @@ import { brandEntry } from "./brand";
 
 export const PHOTO_LIMIT = 6 * 1024 * 1024;
 export const CHUNK_SIZE = 256 * 1024;
+// Smallest accepted shorter side, in pixels, of any inspection photo (camera or gallery original). The
+// camera upload, the gallery verification and the review-time image analysis all use this one value.
+export const MIN_PHOTO_SHORT_EDGE = 320;
+// Largest accepted JPEG, in pixels (width x height), for the camera upload and the review-time analysis;
+// gallery verification rejects a larger JPEG original at upload so it cannot fail review later.
+export const MAX_PHOTO_PIXELS = 24_000_000;
 // Front and wide are required. Angle photos are optional extras, and a visit
 // needs at least one of them, so every visit has at least three photographs.
 export const photoKinds = ["front", "wide"] as const;

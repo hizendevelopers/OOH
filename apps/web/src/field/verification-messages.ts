@@ -1,4 +1,6 @@
 // Worker-facing text for server verification reason codes. The server decides; these messages only explain.
+import { MAX_PHOTO_PIXELS, MIN_PHOTO_SHORT_EDGE } from "../../../../packages/domain/src/inspection";
+
 type Message = { en: string; ar: string };
 
 const byCode: Record<string, (tag: string) => Message> = {
@@ -6,6 +8,23 @@ const byCode: Record<string, (tag: string) => Message> = {
     en: "This file is not a readable JPEG or HEIC photo. Choose the original photo from your gallery.",
     ar: "هذا الملف ليس صورة JPEG أو HEIC قابلة للقراءة. اختر الصورة الأصلية من معرض هاتفك.",
   }),
+  // tag is "<width>x<height>" as measured by the server. Arabic keeps the size in an LTR isolate.
+  resolution_too_low: (tag) => {
+    const size = /^\d+x\d+$/.test(tag) ? tag.replace("x", "×") : "";
+    return {
+      en: `This photo is too small${size ? ` (${size})` : ""}. Photos must be at least ${MIN_PHOTO_SHORT_EDGE} pixels on the shorter side. Choose the original photo, not a screenshot or a resized copy, or take a new photo.`,
+      ar: `هذه الصورة صغيرة جداً${size ? ` (⁦${size}⁩)` : ""}. يجب ألا يقل الضلع الأقصر للصورة عن ${MIN_PHOTO_SHORT_EDGE} بكسل. اختر الصورة الأصلية، لا لقطة شاشة أو نسخة مصغّرة، أو التقط صورة جديدة.`,
+    };
+  },
+  // tag is "<width>x<height>" as measured by the server. Arabic keeps the size in an LTR isolate.
+  resolution_too_high: (tag) => {
+    const size = /^\d+x\d+$/.test(tag) ? tag.replace("x", "×") : "";
+    const limit = MAX_PHOTO_PIXELS / 1_000_000;
+    return {
+      en: `This photo is too large${size ? ` (${size})` : ""}. Photos can be at most ${limit} megapixels. Choose a smaller photo or take a new photo with the camera.`,
+      ar: `هذه الصورة كبيرة جداً${size ? ` (⁦${size}⁩)` : ""}. يجب ألا تزيد دقة الصورة عن ${limit} ميغابكسل. اختر صورة أصغر أو التقط صورة جديدة بالكاميرا.`,
+    };
+  },
   exif_missing: (tag) => ({
     en: `The photo has no ${tag}. Screenshots and edited copies usually lack it. Turn on location for the camera and choose the original photo.`,
     ar: `الصورة لا تحتوي على ${tag === "DateTimeOriginal" ? "تاريخ الالتقاط" : /^GPS/.test(tag) ? "بيانات الموقع" : "بيانات مطلوبة"}. لقطات الشاشة والنسخ المعدّلة لا تحتويه غالباً. فعّل الموقع للكاميرا واختر الصورة الأصلية.`,

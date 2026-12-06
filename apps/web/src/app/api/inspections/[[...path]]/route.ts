@@ -1,4 +1,4 @@
-import { purposeForMethod, requireAccess } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody, purposeForMethod, requireAccess } from "@/server/mfa-gate";
 import { z } from "zod";
 import { currentActor } from "@/server/access";
 import { ApiError } from "@/server/service";
@@ -11,9 +11,9 @@ import {
   submitInspection,
   inspectionStatus,
   inspectionHistory,
-  evidenceAccess,
   submissions,
 } from "@/server/inspections";
+import { evidenceOriginal, evidencePreview, evidenceResponse } from "@/server/evidence-media";
 import {
   inspectionInput,
   CHUNK_SIZE,
@@ -25,11 +25,18 @@ export const dynamic = "force-dynamic";
 // server running this code. Without an explicit limit the platform's short default cut these
 // requests off mid-transaction, so no visit could ever be completed.
 export const maxDuration = 60;
-const json = (body: unknown, status = 200) =>
+const json = (body: unknown, status = 200, extra: Record<string, string> = {}) =>
   Response.json(body, {
     status,
-    headers: { "Cache-Control": "private, no-store" },
+    headers: { "Cache-Control": "private, no-store", ...extra },
   });
+// A busy preview queue answers 503 with a hint of when to try again.
+function retryAfter(e: ApiError): Record<string, string> {
+  const d = e.details as { code?: string; retryAfterSeconds?: number } | undefined;
+  return e.status === 503 && d?.code === "PREVIEW_BUSY" && Number.isFinite(d.retryAfterSeconds)
+    ? { "Retry-After": String(d.retryAfterSeconds) }
+    : {};
+}
 async function body(request: Request, limit: number) {
   if (Number(request.headers.get("content-length") || 0) > limit)
     throw new ApiError(413, "Request too large");
@@ -73,16 +80,20 @@ async function handle(request: Request) {
       if (segments.length === 1) return json(await inspectionStatus(actor, id));
       if (segments.length === 3 && segments[1] === "media") {
         const kind = z.enum(allPhotoKinds).parse(segments[2]);
-        const bytes = await evidenceAccess(actor, id, kind);
-        return new Response(new Uint8Array(bytes), {
-          headers: {
-            "Content-Type": "image/jpeg",
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'none'; sandbox",
-            "Content-Disposition": `inline; filename="${kind}.jpg"`,
-          },
-        });
+        // ?variant=preview asks for something every browser can draw (a JPEG drawn from a HEIC/HEIF
+        // original); the default is the original, unchanged. ?download=1 sends the original as a file.
+        const query = new URL(request.url).searchParams;
+        const variant = z
+          .enum(["original", "preview"])
+          .parse(query.get("variant") ?? "original");
+        const file =
+          variant === "preview"
+            ? await evidencePreview(actor, id, kind)
+            : await evidenceOriginal(actor, id, kind, {
+                download: query.get("download") === "1",
+              });
+        // Streamed: originals may exceed the 4.5 MB limit Vercel puts on buffered response bodies.
+        return evidenceResponse(file);
       }
     }
     if (request.method === "POST" || request.method === "PUT") {
@@ -145,12 +156,14 @@ async function handle(request: Request) {
     }
     throw new ApiError(404, "Endpoint not found");
   } catch (e) {
+    if (e instanceof MfaError) return json(mfaErrorBody(e, requestId), e.status);
     if (e instanceof ApiError)
       return json(
         e.details === undefined
           ? { error: e.message, requestId }
           : { error: e.message, requestId, details: e.details },
         e.status,
+        retryAfter(e),
       );
     if (e instanceof z.ZodError)
       return json({ error: "Invalid inspection request", requestId }, 422);

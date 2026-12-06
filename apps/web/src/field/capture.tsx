@@ -28,6 +28,7 @@ import {
   locationMessages,
   locationMessagesAr,
 } from "./location-policy";
+import { openStream } from "./open-stream";
 import { LocationMap } from "./location-map";
 import { verificationReason } from "./verification-messages";
 import {
@@ -91,7 +92,13 @@ export default function Capture({
     [error, setError] = useState<keyof FieldText | null>(null),
     [now, setNow] = useState(0),
     [pending, setPending] = useState<LocalPhoto | null>(null),
-    [galleryNotice, setGalleryNotice] = useState<{ kind: PhotoKind; warnings: GalleryWarning[] } | null>(null);
+    // The advisory for the last gallery photo picked, tied to that visit and those exact bytes.
+    [galleryNotice, setGalleryNotice] = useState<{
+      draftId: string;
+      kind: PhotoKind;
+      sha256: string;
+      warnings: GalleryWarning[];
+    } | null>(null);
   const stop = () => {
     requestVersion.current++;
     stream.current?.getTracks().forEach((track) => track.stop());
@@ -141,6 +148,20 @@ export default function Capture({
     setCamera(false);
     setReady(false);
   }, [step]);
+  function openCameraStream(version: number) {
+    return openStream(
+      () =>
+        navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        }),
+      () => mounted.current && !document.hidden && version === requestVersion.current,
+    );
+  }
   async function start() {
     setError(null);
     setBusy(true);
@@ -155,14 +176,7 @@ export default function Capture({
     try {
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
         throw new Error("unsupported");
-      const next = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: "environment" },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      });
+      const next = await openCameraStream(version);
       if (
         !mounted.current ||
         !allowed.current ||
@@ -178,6 +192,9 @@ export default function Capture({
       setCamera(true);
       await video.current!.play();
     } catch (e) {
+      // A newer request, Stop camera, a hidden page or an unmounted view already owns the camera state. Calling
+      // stop() here would cancel that newer request by bumping the request version.
+      if (!mounted.current || version !== requestVersion.current) return;
       stop();
       setError(
         (e as { name?: string }).name === "NotAllowedError"
@@ -246,6 +263,15 @@ export default function Capture({
   const locked = draft.state !== "local_draft";
   const kindLabel = (k: PhotoKind) =>
     k === "front" ? t.front : k === "wide" ? t.wide : `${t.angle} ${k.slice(-1)}`;
+  // Saving a front photo moves the selection to Wide, so the advisory stays up after the slot changes
+  // (naming the photo it is about). It is dropped once that slot holds other bytes or the visit changes.
+  const notice =
+    galleryNotice &&
+    galleryNotice.draftId === draft.id &&
+    (draft.photos[galleryNotice.kind]?.sha256 === galleryNotice.sha256 ||
+      (pending?.kind === galleryNotice.kind && pending.sha256 === galleryNotice.sha256))
+      ? galleryNotice
+      : null;
   const kindGuide = (k: PhotoKind) =>
     k === "front" ? t.frontGuide : k === "wide" ? t.wideGuide : t.angleGuide;
   // Front and wide always show; an angle card shows once it has a photo or is selected.
@@ -278,7 +304,7 @@ export default function Capture({
       };
       // Advisory check only: the worker can re-pick now, while still at the site. The server still decides.
       const warnings = await advisoryGalleryCheck(blob);
-      setGalleryNotice({ kind, warnings });
+      setGalleryNotice({ draftId: draft.id, kind, sha256: photo.sha256, warnings });
       await save(photo);
     } catch {
       setError("storage_unavailable");
@@ -371,16 +397,23 @@ export default function Capture({
             />
           </div>
           <p className="field-caption">{t.galleryNote}</p>
-          {galleryNotice && galleryNotice.kind === kind && (
+          {notice && (
             <div
-              className={"notice " + (galleryNotice.warnings.length ? "warning" : "")}
+              className={"notice " + (notice.warnings.length ? "warning" : "")}
               role="status"
             >
-              {galleryNotice.warnings.length === 0 ? (
+              {notice.kind !== kind && (
+                <p>
+                  <strong>
+                    {t.galleryNoticeFor}: <bdi>{kindLabel(notice.kind)}</bdi>
+                  </strong>
+                </p>
+              )}
+              {notice.warnings.length === 0 ? (
                 <p>{t.galleryWarnOk}</p>
               ) : (
                 <>
-                  {galleryNotice.warnings.includes("no_location") && (
+                  {notice.warnings.includes("no_location") && (
                     <p>
                       {platformOf(navigator.userAgent) === "ios"
                         ? t.galleryWarnNoLocationIos
@@ -389,10 +422,11 @@ export default function Capture({
                           : t.galleryWarnNoLocation}
                     </p>
                   )}
-                  {galleryNotice.warnings.includes("no_date") && <p>{t.galleryWarnNoDate}</p>}
-                  {galleryNotice.warnings.includes("unreadable") && (
+                  {notice.warnings.includes("no_date") && <p>{t.galleryWarnNoDate}</p>}
+                  {notice.warnings.includes("unreadable") && (
                     <p>{t.galleryWarnUnreadable}</p>
                   )}
+                  {notice.warnings.includes("too_small") && <p>{t.galleryWarnTooSmall}</p>}
                 </>
               )}
             </div>

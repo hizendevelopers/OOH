@@ -403,7 +403,9 @@ export default function FieldWorkspace() {
           ? t[d.lastError as keyof FieldText] || t.task_conflict
           : d.receipt
             ? t.receivedTime + ": " + fieldTime(d.receipt.receivedAt, locale === "ar")
-            : t.localReceiptWarning}
+            : online && (d.state === "queued" || d.state === "uploading")
+              ? t.uploading
+              : t.localReceiptWarning}
       </p>
       {d.receipt && (
         <p>
@@ -872,6 +874,9 @@ export default function FieldWorkspace() {
                       </p>
                     )}
                   {Object.values(draft.photos).map((photo) => {
+                    // A gallery original carries its location in the photo's own EXIF, which the server checks;
+                    // there is no live reading to re-take, so no capture warning applies (the store skips it too).
+                    if (photo.source === "gallery") return null;
                     const result = assessPhotoLocation(photo, draft.task);
                     return result.status !== "within_area" && result.status !== "first_capture" ? (
                       <p key={photo.kind} className="notice warning">

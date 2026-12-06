@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { currentActor, signInRequired } from "@/server/access";
-import { MfaError, purposeForMethod, requireAccess } from "@/server/mfa-gate";
+import { MfaError, mfaErrorBody, purposeForMethod, requireAccess } from "@/server/mfa-gate";
 import { createWorker } from "@/server/worker-management";
 import { getDb } from "@/server/db";
 import { ConfigurationError } from "@/server/env";
@@ -71,9 +71,31 @@ async function handle(request: Request) {
       }
       if (route === "overview") return json(await overview(actor));
       if (route === "inventory") return json(await inventory(actor));
+      // Assignment status of up to 200 faces by id, for reconciling a bulk assignment (administrator only).
+      if (route === "faces/status") {
+        const { faceStatus, parseFaceIds } = await import("@/server/face-status");
+        return json(await faceStatus(actor, parseFaceIds(new URL(request.url).searchParams.get("ids"))));
+      }
       if (route === "workers") return json(await workers(actor));
       if (route === "audit") return json(await auditLog(actor));
-      if (route === "assignments") return json(await assignments(actor));
+      if (route === "assignments") {
+        // paged=true: administrator list, one page at a time ({ items, nextCursor, limit, total }).
+        // Without it the plain array stays, for the field app and offline sync.
+        const params = new URL(request.url).searchParams;
+        if (params.get("paged") === "true") {
+          const { assignmentPage } = await import("@/server/assignment-list");
+          return json(await assignmentPage(actor, params));
+        }
+        return json(await assignments(actor));
+      }
+      if (route === "assignments/summary") {
+        const { assignmentSummary } = await import("@/server/assignment-list");
+        return json(await assignmentSummary(actor));
+      }
+      if (route === "assignments/open-ids") {
+        const { openAssignmentIds } = await import("@/server/assignment-list");
+        return json(await openAssignmentIds(actor, new URL(request.url).searchParams.get("city")));
+      }
       if (route.startsWith("assignments/")) {
         const [task] = await assignments(actor, route.split("/")[1]);
         if (!task) throw new ApiError(404, "Assignment not found");
@@ -216,8 +238,8 @@ async function handle(request: Request) {
         503,
       );
     }
-    if (error instanceof MfaError)
-      return json({ error: error.message, code: error.code, requestId }, error.status);
+    // action tells the client it can re-verify with POST /api/security/step-up instead of signing out.
+    if (error instanceof MfaError) return json(mfaErrorBody(error, requestId), error.status);
     if (error instanceof ApiError)
       return json({ error: error.message, requestId }, error.status);
     if (error instanceof z.ZodError)

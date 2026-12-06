@@ -29,7 +29,7 @@ async function original(overrides: { lat?: number | null; lon?: number | null } 
     lon: overrides.lon === undefined ? 44 : overrides.lon,
     dateTime: when,
     width: 320 + counter,
-    height: 240,
+    height: 320, // shorter side at the 320 px minimum
   });
 }
 

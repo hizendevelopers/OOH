@@ -1,4 +1,6 @@
 import { defineConfig } from "@playwright/test";
+// Read by the specs (tests/e2e/base-url.ts) for Origin headers and URL assertions.
+process.env.IBVS_E2E_BASE_URL = "http://localhost:3000";
 export default defineConfig({
   testDir: "tests/e2e",
   workers: 1,

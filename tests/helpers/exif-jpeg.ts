@@ -9,9 +9,11 @@ export async function jpegWithExif(options: {
   offset?: string | null;
   width?: number;
   height?: number;
+  // EXIF Orientation (1-8). 5-8 mean the stored pixels are displayed turned a quarter.
+  orientation?: number;
 }) {
   const base = await sharp({
-    create: { width: options.width ?? 320, height: options.height ?? 240, channels: 3, background: "#4a7" },
+    create: { width: options.width ?? 427, height: options.height ?? 320, channels: 3, background: "#4a7" },
   })
     .jpeg()
     .toBuffer();
@@ -29,7 +31,8 @@ export async function jpegWithExif(options: {
   };
   const withGps = options.lat !== undefined && options.lat !== null && options.lon !== undefined && options.lon !== null;
   const withDate = Boolean(options.dateTime);
-  const ifd0Entries = (withDate ? 1 : 0) + (withGps ? 1 : 0);
+  const withOrientation = options.orientation !== undefined;
+  const ifd0Entries = (withOrientation ? 1 : 0) + (withDate ? 1 : 0) + (withGps ? 1 : 0);
   const exifEntries = (withDate ? 2 : 0);
   const gpsEntries = withGps ? 4 : 0;
   // Build data area after the IFDs.
@@ -47,6 +50,7 @@ export async function jpegWithExif(options: {
     return off;
   };
   const ifd0Parts: Buffer[] = [];
+  if (withOrientation) ifd0Parts.push(entry(0x0112, 3, 1, inl(u16(options.orientation!))));
   if (withDate) ifd0Parts.push(entry(0x8769, 4, 1, u32(exifOff)));
   if (withGps) ifd0Parts.push(entry(0x8825, 4, 1, u32(gpsOff)));
   const ifd0 = Buffer.concat([u16(ifd0Entries), ...ifd0Parts, u32(0)]);
@@ -79,7 +83,7 @@ export async function jpegWithExif(options: {
 }
 
 export async function plainJpeg() {
-  return sharp({ create: { width: 320, height: 240, channels: 3, background: "#777" } }).jpeg().toBuffer();
+  return sharp({ create: { width: 427, height: 320, channels: 3, background: "#777" } }).jpeg().toBuffer();
 }
 
 // Wall-clock text of an instant in Asia/Baghdad, in EXIF form.

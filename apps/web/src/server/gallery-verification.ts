@@ -2,8 +2,10 @@
 // The browser never supplies EXIF, coordinates or dates for approval: they are read here from the
 // original bytes, and site coordinates come from the database.
 import exifr from "exifr";
+import { MAX_PHOTO_PIXELS, MIN_PHOTO_SHORT_EDGE } from "../../../../packages/domain/src/inspection";
 
-export const VERIFIER_VERSION = "gallery-exif-v1";
+// v2 adds the short-edge resolution rule (step 1b); the EXIF, date and distance rules are unchanged from v1.
+export const VERIFIER_VERSION = "gallery-exif-v2";
 export const SITE_TIMEZONE = "Asia/Baghdad";
 export const MAX_PHOTO_DISTANCE_M = 100;
 export const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
@@ -116,6 +118,9 @@ export const MANDATORY_EXIF = ["DateTimeOriginal", "GPSLatitude", "GPSLatitudeRe
 
 export type DecisionInput = {
   format: ImageFormat | null;
+  // Displayed size of the original (EXIF/container orientation applied), read from its bytes on the
+  // server. null or absent when it could not be measured; the resolution rule is then not applied.
+  dimensions?: { width: number; height: number } | null;
   exif: RawExif;
   uploadedAtMs: number;
   nowMs: number;
@@ -146,6 +151,19 @@ export function decideGalleryPhoto(input: DecisionInput): Decision {
   if (!input.format) {
     reject("unsupported_or_corrupt", "Use an original JPEG or HEIC/HEIF photo from the phone gallery.");
     return finish(null);
+  }
+
+  // 1b. Resolution: the same shorter-side minimum as camera photos and the review-time image analysis,
+  // so a photo accepted here cannot later fail review for its size. Never upscaled.
+  if (input.dimensions && Math.min(input.dimensions.width, input.dimensions.height) < MIN_PHOTO_SHORT_EDGE) {
+    const { width, height } = input.dimensions;
+    reject(`resolution_too_low:${width}x${height}`, `The photo is ${width}×${height} pixels; the shorter side must be at least ${MIN_PHOTO_SHORT_EDGE}.`);
+  }
+  // A JPEG is analysed at review with the same pixel cap as camera photos, so a larger one is refused now.
+  // HEIC/HEIF is not analysed at review, so this cap does not apply to it.
+  if (input.format === "jpeg" && input.dimensions && input.dimensions.width * input.dimensions.height > MAX_PHOTO_PIXELS) {
+    const { width, height } = input.dimensions;
+    reject(`resolution_too_high:${width}x${height}`, `The photo is ${width}×${height} pixels; the limit is ${MAX_PHOTO_PIXELS / 1_000_000} megapixels.`);
   }
 
   // 2. Mandatory EXIF tags.

@@ -1,3 +1,4 @@
+import { ORIGIN } from "./base-url";
 import { readFileSync } from "node:fs";
 import { loginAdmin } from "./admin-login";
 import path from "node:path";
@@ -9,7 +10,7 @@ const password = process.env.IBVS_DEMO_PASSWORD;
 test.skip(!password, "Requires the isolated browser-check database");
 test.use({ actionTimeout: 30000 });
 
-const origin = "http://localhost:3000";
+const origin = ORIGIN;
 
 async function login(page: Page, email: string) {
   await page.goto("/sign-in");

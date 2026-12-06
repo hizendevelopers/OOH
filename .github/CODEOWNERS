@@ -1,0 +1,19 @@
+# Code owners for hizendevelopers/OOH. See docs/ops/github-protection.md.
+#
+# Single-maintainer repository: every path is owned by the repository owner account.
+# GitHub does not let a pull request author approve their own pull request, so while the
+# owner is the only code owner, "require code owner review" cannot add separation of duties.
+# Add a second reviewer (user or team with write access) here first when one exists.
+# Last matching pattern wins.
+
+*                         @hizendevelopers
+
+# Security-sensitive paths, listed explicitly so a future second owner can be added here.
+/.github/                 @hizendevelopers
+/vercel.json              @hizendevelopers
+/Dockerfile               @hizendevelopers
+/compose.yaml             @hizendevelopers
+/db/                      @hizendevelopers
+/scripts/                 @hizendevelopers
+/package.json             @hizendevelopers
+/package-lock.json        @hizendevelopers
