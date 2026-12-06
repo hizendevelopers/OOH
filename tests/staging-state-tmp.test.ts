@@ -7,6 +7,16 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanupStaleTemps, ensureState, loadState, saveState, secureRemove, stateFile } from "../scripts/staging-state";
 
+// ESM namespaces cannot be spied on, so chmod is wrapped through a module mock; it passes through unless a test asks it to fail.
+const chmodControl = vi.hoisted(() => ({ fail: false }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    chmod: (...args: Parameters<typeof actual.chmod>) => (chmodControl.fail ? Promise.reject(new Error("EPERM")) : actual.chmod(...args)),
+  };
+});
+
 const SECRET = "TOPSECRET-" + "s".repeat(48);
 const dirs: string[] = [];
 const tmpDir = async () => {
@@ -139,9 +149,12 @@ describe("A3: stale temporary state files", () => {
         process.env.SystemRoot = orig;
       }
     } else {
-      const fs = await import("node:fs/promises");
-      vi.spyOn(fs, "chmod").mockRejectedValue(new Error("EPERM"));
-      await expect(saveState(dir, { betterAuthSecret: SECRET, createdAt: "t" })).rejects.toThrow(/refusing to write the secret state/);
+      chmodControl.fail = true;
+      try {
+        await expect(saveState(dir, { betterAuthSecret: SECRET, createdAt: "t" })).rejects.toThrow(/refusing to write the secret state/);
+      } finally {
+        chmodControl.fail = false;
+      }
     }
     void cp;
     expect(await readdir(dir)).toEqual([]);
