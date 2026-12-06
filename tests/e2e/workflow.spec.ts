@@ -1,3 +1,4 @@
+import { ORIGIN } from "./base-url";
 // IBVS-009 browser workflow: administrator -> worker -> supervisor review, against the isolated server only.
 //
 // Run (local test data only; never a hosted database):
@@ -13,9 +14,14 @@ import sharp from "sharp";
 import { loginAdmin } from "./admin-login";
 import { WORKFLOW_ADMIN, WORKFLOW_SITE } from "../helpers/workflow-e2e-constants";
 
-const ORIGIN = "http://localhost:3100";
+// ORIGIN comes from the isolated config (IBVS_E2E_PORT).
 const CHUNK = 256 * 1024;
 test.skip(!process.env.IBVS_DEMO_PASSWORD || !process.env.IBVS_LOCAL_DB, "Requires a database seeded by tests/helpers/seed-workflow-db.ts");
+// The DEMO seed (npm run test:browser, or the isolated runner with --seed demo) has no workflow administrator, so
+// this spec runs only when the isolated runner says it seeded the workflow database:
+//   npx tsx tests/helpers/run-isolated-e2e.ts --seed workflow -- tests/e2e/workflow.spec.ts --project=chromium
+// (or set IBVS_E2E_SEED=workflow yourself after the two manual steps above).
+test.skip(process.env.IBVS_E2E_SEED !== "workflow", "Runs only against the workflow seed (IBVS_E2E_SEED=workflow)");
 test.use({ actionTimeout: 30000 });
 
 const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");

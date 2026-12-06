@@ -1,3 +1,4 @@
+import { ORIGIN } from "./base-url";
 import { test, expect, type Page } from "@playwright/test";
 import { loginAdmin } from "./admin-login";
 const password = process.env.IBVS_DEMO_PASSWORD;
@@ -129,7 +130,7 @@ test("admin creates GPS test location, corrects coordinates, worker finds it and
   await expect(modal).toHaveCount(0);
 
   const workerContext = await browser.newContext({
-    baseURL: "http://localhost:3000",
+    baseURL: ORIGIN,
     permissions: ["camera", "geolocation"],
     geolocation: { latitude: 24.8601, longitude: 67.01, accuracy: 10 },
   });
