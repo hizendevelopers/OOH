@@ -16,7 +16,7 @@ import {
   normaliseEnvs,
   planVercelEnv,
   redact,
-  sharedSettingsToCreate,
+  sharedSettingsPlan,
   stagingUserFor,
   validatePreviewOrigin,
   verifyNarrowed,
@@ -183,9 +183,9 @@ describe("Vercel plan", () => {
     const plan = planVercelEnv(existing, [], { allowNarrow: false });
     expect(plan.notes.join("\n")).toMatch(/NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M: set for production but NOT Preview/);
     expect(plan.notes.join("\n")).toMatch(/IBVS_REQUIRE_SIGN_IN: inherited by Preview/);
-    const create = sharedSettingsToCreate(existing, { NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M: "100" });
-    expect(create).toEqual([{ key: "NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M", value: "100", type: "plain" }]);
-    expect(sharedSettingsToCreate([], {}).find((d) => d.key === "IBVS_REQUIRE_SIGN_IN")).toMatchObject({ value: "true" });
+    const create = sharedSettingsPlan(existing, { NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M: "100" }, { allowDifferent: false });
+    expect(create.desired).toEqual([{ key: "NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M", value: "100", type: "plain" }]);
+    expect(sharedSettingsPlan([], {}, { allowDifferent: false }).desired.find((d) => d.key === "IBVS_REQUIRE_SIGN_IN")).toMatchObject({ value: "true" });
   });
   it("accepts only a stable https origin", () => {
     expect(validatePreviewOrigin("https://ibvs-staging.example.com")).toBe("https://ibvs-staging.example.com");
@@ -205,9 +205,8 @@ describe("Vercel client (stubbed fetch)", () => {
       return new Response(JSON.stringify({ error: { code: "forbidden", message: "bad token tok_SECRET_123456" } }), { status: 403 });
     });
     const client = new VercelClient("tok_SECRET_123456", "prj_1", "team_1");
-    await expect(client.create("DATABASE_URL", "v", "sensitive")).rejects.toThrow(/HTTP 403 forbidden bad token \*\*\*\*/);
+    await expect(client.list()).rejects.toThrow(/HTTP 403 forbidden bad token \*\*\*\*/);
     expect(calls[0].url).toBe("https://api.vercel.com/v10/projects/prj_1/env?teamId=team_1");
-    expect(JSON.parse(String(calls[0].init.body))).toEqual({ key: "DATABASE_URL", value: "v", type: "sensitive", target: ["preview"] });
     expect((calls[0].init.headers as Record<string, string>).authorization).toBe("Bearer tok_SECRET_123456");
     await expect(client.setTargets("e1", ["production"])).rejects.toThrow();
     expect(calls[1].url).toBe("https://api.vercel.com/v9/projects/prj_1/env/e1?teamId=team_1");
@@ -221,18 +220,13 @@ describe("Vercel client (stubbed fetch)", () => {
 });
 
 describe("guided setup script", () => {
-  it("is PowerShell 5.1 compatible, hides secrets and never writes them to disk or the console", async () => {
+  it("hides secrets and never writes them to disk or the console (real invocations are in staging-audit.test.ts)", async () => {
     const ps1 = await readFile(`${ROOT}/scripts/staging-setup.ps1`, "utf8");
-    expect(ps1).not.toMatch(/&&|\|\|/);
     expect(ps1).toContain("-AsSecureString");
-    expect(ps1).toContain("[switch]$WhatIf");
-    expect(ps1).toContain("[switch]$SkipVercel");
-    expect(ps1).toContain("[switch]$AllowEditProductionScopedEntries");
     expect(ps1).not.toMatch(/Write-Host.*(\$env:|\$admin|\$token)|Out-File|Set-Content|Add-Content/);
-    expect(ps1).toMatch(/Remove-Item "Env:\$name"/);
   });
   it("the runner has no destructive probe, no psql, and no .env access", async () => {
-    for (const f of ["staging-run.ts", "staging-migrate.ts", "staging-verify-isolation.ts", "seed-staging.ts"]) {
+    for (const f of ["staging-run.ts", "staging-setup-core.ts", "staging-state.ts", "staging-migrate.ts", "staging-verify-isolation.ts", "seed-staging.ts"]) {
       const text = await readFile(`${ROOT}/scripts/${f}`, "utf8");
       expect(text, f).not.toMatch(/destructiveProbes|spawn\("psql|\.env\.local|dotenv|loadEnvConfig|with-app-env/);
     }

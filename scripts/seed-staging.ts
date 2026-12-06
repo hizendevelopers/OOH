@@ -1,21 +1,24 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- catalog rows and the app's loosely typed service results */
 // Synthetic, bounded seed for schema ibvs_staging, run AS ibvs_staging_app (never as an administrator).
 //
-//   $env:STAGING_DATABASE_URL = "<the staging role's connection string>"
-//   $env:STAGING_CREDENTIALS_FILE = ".local/staging/credentials-<timestamp>.txt"   # created by you or by staging-setup
-//   $env:STAGING_BETTER_AUTH_SECRET = "<the Preview BETTER_AUTH_SECRET>"            # optional: enables TOTP enrolment
-//   npx tsx scripts/seed-staging.ts
+// Normally started by scripts/staging-run.ts (through staging-setup.ps1), which supplies, in the child's environment only:
+// STAGING_DATABASE_URL, STAGING_CREDENTIALS_FILE (under .local/) and STAGING_BETTER_AUTH_SECRET (enables TOTP enrolment).
 //
 // Everything is synthetic (example.invalid-style addresses, generated JPEGs with synthetic EXIF). Passwords and
 // TOTP secrets are generated now and written ONLY to the credentials file; they are never printed or logged.
-// Exit codes: 0 seeded, 3 already seeded (nothing changed), 1 refused or failed.
+// Credentials are appended to the protected file as each account is created, so nothing is lost if the run stops midway.
+// Exit codes: 0 seeded, 3 already seeded (nothing changed), 4 partially seeded earlier (see the recovery section of
+// docs/ops/staging-isolation.md), 1 refused or failed.
 import { randomBytes, randomUUID } from "node:crypto";
-import { appendFile, chmod, mkdir, writeFile } from "node:fs/promises";
+import { appendFile } from "node:fs/promises";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { jpegWithExif, baghdadExifText } from "../tests/helpers/exif-jpeg";
-import { STAGING_ROLE, STAGING_SCHEMA, renderReport, roleSideChecks } from "./staging-lib";
+import { STAGING_ROLE, STAGING_SCHEMA, renderReport, roleSideChecks, type Conn } from "./staging-lib";
+import { createRestrictedFile } from "./staging-state";
+
+export { createRestrictedFile };
+export const SEED_MARKER = "seed:synthetic-v1";
 
 export const LIMITS = { maxSites: 300, maxVisits: 30, maxEvidenceBytes: 20 * 1024 * 1024, maxRows: 3000, batch: 50, pauseMs: 250 } as const;
 export const ORG_A = "stg-iraq";
@@ -29,7 +32,17 @@ const CITIES: [string, number, number][] = [
   ["Najaf", 32.0045, 44.3396],
 ];
 
-export type SeedOptions = { sitesA: number; sitesB: number; visits: number; enrolTotp: boolean; sleep?: (ms: number) => Promise<void> };
+export type SeedOptions = {
+  sitesA: number;
+  sitesB: number;
+  visits: number;
+  enrolTotp: boolean;
+  sleep?: (ms: number) => Promise<void>;
+  // Called after each account is created (and again once its TOTP is enrolled); used to persist credentials incrementally.
+  onCredential?: (credential: Credential, stage: "created" | "totp") => Promise<void> | void;
+  // Test hook: throws after this many accounts to simulate an interrupted run.
+  failAfterAccounts?: number;
+};
 export type Credential = { organization: string; role: string; email: string; password: string; totpSecret?: string; backupCodes?: string[] };
 export type SeedResult = { credentials: Credential[]; counts: Record<string, number>; evidenceBytes: number; visitsReceived: number; skippedVisits: string[] };
 
@@ -101,7 +114,10 @@ export async function runSeed(options: SeedOptions): Promise<SeedResult> {
     const pw = password();
     budget.take(4);
     const user = await provision({ email: `${local}@${EMAIL_DOMAIN}`, name, password: pw, role, organizationId: org });
-    credentials.push({ organization: org, role, email: `${local}@${EMAIL_DOMAIN}`, password: pw });
+    const credential: Credential = { organization: org, role, email: `${local}@${EMAIL_DOMAIN}`, password: pw };
+    credentials.push(credential);
+    await options.onCredential?.(credential, "created");
+    if (options.failAfterAccounts !== undefined && credentials.length >= options.failAfterAccounts) throw new Error("Simulated interruption");
     return { id: user.id as string, name, email: `${local}@${EMAIL_DOMAIN}`, organizationId: org, role };
   };
   const adminA = await make(ORG_A, "admin", "stg-admin-1", "STAGING Administrator One");
@@ -213,6 +229,7 @@ export async function runSeed(options: SeedOptions): Promise<SeedResult> {
       await auth.api.verifyTOTP({ body: { code }, headers });
       cred.totpSecret = secret;
       cred.backupCodes = enabled.backupCodes;
+      await options.onCredential?.(cred, "totp");
       await sleep(LIMITS.pauseMs);
     }
   }
@@ -224,30 +241,36 @@ export async function runSeed(options: SeedOptions): Promise<SeedResult> {
   }
   return { credentials, counts, evidenceBytes: budget.bytes, visitsReceived, skippedVisits };
 }
+// "empty": nothing seeded; "complete": the setup recorded the completion marker; "partial": accounts exist without the marker
+// (an earlier run was interrupted). Reads only; works as the staging role (SELECT is granted on every table).
+export async function classifySeedState(conn: Conn): Promise<{ state: "empty" | "partial" | "complete"; users: number }> {
+  const [{ users }] = (await conn.query(`SELECT count(*)::int users FROM "user" WHERE email LIKE '%@${EMAIL_DOMAIN}'`)).rows;
+  const marked = (await conn.query(`SELECT 1 FROM ${STAGING_SCHEMA}.schema_migrations WHERE name=$1`, [SEED_MARKER])).rows.length > 0;
+  return { state: users === 0 ? "empty" : marked ? "complete" : "partial", users };
+}
+export class SeedPartial extends Error {
+  constructor(public users: number) {
+    super(`The staging schema holds ${users} synthetic account(s) from an earlier run that did not finish. Nothing was changed. Recovery: re-run staging-setup.ps1 with -ResetStagingSchema (it drops and rebuilds ONLY ibvs_staging after you confirm), see docs/ops/staging-isolation.md > Recovery.`);
+  }
+}
 export class SeedAlreadyDone extends Error {
   constructor() {
     super("The staging schema is already seeded; nothing changed");
   }
 }
 
+export function credentialLines(c: Credential, stage: "created" | "totp" = "created") {
+  if (stage === "totp") return `       TOTP secret for ${c.email}: ${c.totpSecret}  backup codes: ${(c.backupCodes ?? []).join(" ")}\n`;
+  return `${c.role.padEnd(6)} ${c.organization.padEnd(10)} ${c.email}  password: ${c.password}\n`;
+}
 export function credentialsText(result: SeedResult) {
   const lines = ["IBVS STAGING synthetic accounts. Synthetic data only. Delete this file when done.", ""];
   for (const c of result.credentials) {
-    lines.push(`${c.role.padEnd(6)} ${c.organization.padEnd(10)} ${c.email}  password: ${c.password}`);
-    if (c.totpSecret) lines.push(`       TOTP secret: ${c.totpSecret}  backup codes: ${(c.backupCodes ?? []).join(" ")}`);
+    lines.push(credentialLines(c).trimEnd());
+    if (c.totpSecret) lines.push(credentialLines(c, "totp").trimEnd());
   }
   return lines.join("\n") + "\n";
 }
-// Creates the file (if needed) readable by the current user only. Windows ignores chmod, so icacls is used there.
-export async function createRestrictedFile(file: string) {
-  await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, "", { flag: "a", mode: 0o600 });
-  if (process.platform === "win32") {
-    const user = `${process.env.USERDOMAIN ? process.env.USERDOMAIN + "\\" : ""}${process.env.USERNAME}`;
-    execFileSync("icacls", [file, "/inheritance:r", "/grant:r", `${user}:(F)`], { stdio: "ignore" });
-  } else await chmod(file, 0o600);
-}
-
 async function main() {
   const url = process.env.STAGING_DATABASE_URL;
   const credentialsFile = process.env.STAGING_CREDENTIALS_FILE;
@@ -278,14 +301,25 @@ async function main() {
       throw new Error("Refusing to seed: the isolation checks do not pass");
     }
     console.log(`Isolation preconditions passed (${checks.counts().pass} checks).`);
+    const state = await classifySeedState(conn);
+    if (state.state === "complete") throw new SeedAlreadyDone();
+    if (state.state === "partial") throw new SeedPartial(state.users);
   } finally {
     await client.end();
   }
   const { closeDb } = await import("../apps/web/src/server/db");
   try {
-    const result = await runSeed({ sitesA: 120, sitesB: 20, visits: 6, enrolTotp: Boolean(preview && preview.length >= 32) });
     await createRestrictedFile(target);
-    await appendFile(target, credentialsText(result));
+    await appendFile(target, `# run ${new Date().toISOString()}\n`);
+    const result = await runSeed({
+      sitesA: 120,
+      sitesB: 20,
+      visits: 6,
+      enrolTotp: Boolean(preview && preview.length >= 32),
+      onCredential: async (credential, stage) => {
+        await appendFile(target, credentialLines(credential, stage));
+      },
+    });
     console.log(`Seeded: ${JSON.stringify(result.counts)}; evidence ${result.evidenceBytes} bytes; visits received ${result.visitsReceived}${result.skippedVisits.length ? `; skipped ${result.skippedVisits.length}` : ""}.`);
     for (const s of result.skippedVisits) console.log(`  skipped visit: ${s}`);
     console.log(`${result.credentials.length} synthetic accounts written to ${target} (restricted to the current user).`);
@@ -299,6 +333,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
     if (error instanceof SeedAlreadyDone) {
       console.log(error.message);
       process.exit(3);
+    }
+    if (error instanceof SeedPartial) {
+      console.error(error.message);
+      process.exit(4);
     }
     const url = process.env.STAGING_DATABASE_URL ?? "";
     console.error(String(error?.message ?? error).split(url || "\u0000").join("****").replace(/postgres(ql)?:\/\/\S+/gi, "postgresql://****"));

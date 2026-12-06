@@ -51,3 +51,27 @@ export async function runProvision(pg: PGlite) {
   }
 }
 export const SEED_STAGING_ORGS = () => read("db", "staging", "seed-organizations.sql");
+
+// Production built in the REAL manual order (docs/ops/db-020-021-recovery.md): migrations 001..006, then
+// db/supabase.sql, then db/manual/apply-*.sql (which carry migrations 007..021). Functions created after
+// supabase.sql keep the default PUBLIC EXECUTE, which is the situation audit finding 3 describes.
+export async function buildProductionRealOrder(pg: PGlite) {
+  await pg.exec(`
+    CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE ROLE service_role NOLOGIN BYPASSRLS;
+    CREATE ROLE authenticator NOLOGIN;
+    CREATE SCHEMA extensions;
+    CREATE ROLE ibvs_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+    CREATE SCHEMA ibvs;
+    SET search_path = ibvs, extensions, public;
+    CREATE TABLE schema_migrations(name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());`);
+  const dir = path.join(ROOT, "db", "migrations");
+  for (const file of (await readdir(dir)).filter((f) => f.endsWith(".sql") && /^00[1-6]_/.test(f)).sort()) {
+    await pg.exec(await readFile(path.join(dir, file), "utf8"));
+    await pg.query("INSERT INTO schema_migrations(name) VALUES($1)", [file]);
+  }
+  await pg.exec(await read("db", "supabase.sql"));
+  await pg.exec("SET search_path = ibvs, extensions, public");
+  const manual = path.join(ROOT, "db", "manual");
+  for (const file of (await readdir(manual)).filter((f) => f.endsWith(".sql")).sort()) await pg.exec(await readFile(path.join(manual, file), "utf8"));
+  await pg.exec("RESET search_path");
+}

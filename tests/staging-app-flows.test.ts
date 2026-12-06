@@ -170,3 +170,37 @@ it("left production exactly as it was: fingerprint, rows and same-email accounts
   const staging = (await pg.query(`SELECT name FROM ibvs_staging.organizations WHERE id='stg-iraq'`)).rows;
   expect(staging).toEqual([{ name: "STAGING synthetic organisation A" }]);
 });
+
+it("an interrupted seed keeps the credentials written so far, is classified partial, and recovers after a reset (audit item 10)", async () => {
+  const { classifySeedState, SEED_MARKER } = await import("../scripts/seed-staging");
+  const c = conn(pg);
+  const rebuild = async () => {
+    await pg.exec("RESET ROLE; RESET search_path");
+    await pg.exec("DROP SCHEMA ibvs_staging CASCADE");
+    await runProvision(pg);
+    await stagingMigrate(c, await buildPlan(ROOT));
+    await pg.exec(await SEED_STAGING_ORGS());
+    await pg.exec(`SET ROLE ${STAGING_ROLE}; SET search_path = ibvs_staging, extensions, public`);
+  };
+  await pg.exec(`SET ROLE ${STAGING_ROLE}; SET search_path = ibvs_staging, extensions, public`);
+  expect((await classifySeedState(c)).state).toBe("partial"); // seeded above, but the setup has not recorded the marker
+  await pg.exec("RESET ROLE; RESET search_path");
+  await pg.exec(`INSERT INTO ibvs_staging.schema_migrations(name) VALUES('${SEED_MARKER}')`);
+  await pg.exec(`SET ROLE ${STAGING_ROLE}; SET search_path = ibvs_staging, extensions, public`);
+  expect((await classifySeedState(c)).state).toBe("complete");
+  // Reset ONLY ibvs_staging (what -ResetStagingSchema does), rebuild, then interrupt a seed after two accounts.
+  await rebuild();
+  expect((await classifySeedState(c)).state).toBe("empty");
+  const written: string[] = [];
+  await expect(
+    runSeed({ sitesA: 2, sitesB: 1, visits: 0, enrolTotp: false, sleep: async () => {}, failAfterAccounts: 2, onCredential: (cred) => void written.push(cred.email) }),
+  ).rejects.toThrow("Simulated interruption");
+  expect(written).toHaveLength(2); // persisted as each account was created
+  expect(await classifySeedState(c)).toMatchObject({ state: "partial", users: 2 });
+  // Recovery: reset, then a complete seed.
+  await rebuild();
+  const again = await runSeed({ sitesA: 2, sitesB: 1, visits: 0, enrolTotp: false, sleep: async () => {} });
+  expect(again.credentials).toHaveLength(7);
+  await pg.exec("RESET ROLE; RESET search_path");
+  expect((await fingerprintProduction(c)).hash).toBe(prodBefore.hash);
+});

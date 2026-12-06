@@ -17,43 +17,73 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\staging-setup.ps1 -W
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\staging-setup.ps1 -PreviewOrigin https://<stable-preview-origin>
 ```
 
-You are asked for (input hidden, held only in process memory and in the environment of the child Node process,
-removed at the end, never written to disk or printed):
+You are asked for, one prompt each (input hidden with `Read-Host -AsSecureString`, held only in process memory and in the
+environment of the child Node process, removed at the end, never written to disk, never on a command line):
 
-1. the **administrative Postgres connection string** (the `postgres` role; Supabase > Connect > Session pooler URI);
-2. a **Vercel API token** (or set `$env:VERCEL_TOKEN` first), the **Vercel project id** (or name) and **team id** (`team_...`);
+1. the **administrative Postgres connection string** (the `postgres` role; Supabase > Connect > **Session pooler** URI);
+2. a **Vercel API token**, the **Vercel project id** (or name) and **team id** (`team_...`);
 3. the **stable Preview origin** (`-PreviewOrigin`, see section 4).
 
-Useful switches: `-SkipVercel` (database steps only), `-AppPort 6543` (port of the staging role's DATABASE_URL; on the Supabase pooler the default is 5432, the SESSION pooler,
-because whether `options=-c search_path=...` is honoured by the transaction pooler is unproven; the role-level
-`ALTER ROLE ... SET search_path` that provisioning sets is the robust fallback in either mode), `-PreviewSetting @{ NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M = '100' }`
-(GPS/sign-in settings Preview must use when they are not already inherited; use production's values, never weaker),
-`-AllowEditProductionScopedEntries` (section 5; default OFF). The run is idempotent: re-run it any time.
+Before the first hosted write the run shows the last 4 characters of the Supabase project reference, the masked host, the
+database name and the Vercel project NAME and team (fetched from Vercel after the token is validated), and asks you to type
+the last 4 characters of the project reference. Nothing is typed into a command line, and `-Yes` exists only with `-WhatIf`.
+
+Switches:
+
+| Switch | Effect |
+|---|---|
+| `-WhatIf` | plan only |
+| `-SkipVercel` | database steps only; the existing Preview `DATABASE_URL` stays valid (the role password is NOT rotated) |
+| `-AppPort 6543` | port of the staging role's DATABASE_URL (default 5432, the SESSION pooler; whether the transaction pooler honours `options=-c search_path=...` is unproven, the role-level `ALTER ROLE ... SET search_path` set by provisioning is the fallback in either mode) |
+| `-PreviewSettingKeys` / `-PreviewSettingValues` | string arrays of GPS/sign-in settings for Preview, same order and count, for example `-PreviewSettingKeys NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M -PreviewSettingValues 100` (or one string: `-PreviewSettings "KEY=VALUE;KEY=VALUE"`). Only the names in section 4 are accepted; anything else fails before any prompt. A hashtable cannot be passed through `powershell -File`, which is why arrays are used |
+| `-AllowDifferentGpsSettings` | permit values that differ from production's readable ones (loud warning; default OFF) |
+| `-AllowEditProductionScopedEntries` | section 5; default OFF |
+| `-RotateRolePassword` | rotate the staging role password now and update Vercel in the same run |
+| `-ResetStagingSchema` | recovery (section 11): drops and rebuilds ONLY `ibvs_staging` after a typed confirmation |
+
+The run is idempotent and resumable: re-run the same command at any time. Ctrl+C is safe: the run prints that it was
+interrupted, nothing secret is printed, and every step below is re-runnable (section 11 lists the state each step leaves).
 
 It runs, in order, and stops at the first failure:
 
 | Step | What happens |
 |---|---|
-| a. preflight | shows the masked host suffix and database name; confirms schema `ibvs` exists; says FIRST RUN or RE-RUN; validates the Vercel token with a read-only call before anything is changed |
-| b. provision | runs `db/staging/provision-staging.sql`, then sets a freshly generated random password (32 random bytes) as a SCRAM verifier, so the plaintext never appears in a statement or server log |
+| a. preflight | database reads only; a **full Vercel plan** (token, project, team, every entry, overlaps, GPS/sign-in blockers) so a Vercel problem is found **before any database change**; then the confirmation gate |
+| b. provision | runs `db/staging/provision-staging.sql`; the role password (random, 32 bytes) is created once, stored in `.local/staging/secret-state` and set as a SCRAM verifier (the plaintext never appears in a statement or server log); a re-run re-applies the SAME stored password, so Preview is not invalidated |
 | c. migrate | applies migrations 001..021, `db/spatial.sql` (only if PostGIS is already installed) and the grants derived from `db/supabase.sql` to `ibvs_staging` only, in one transaction, with a metadata fingerprint of `ibvs` before and after (any difference rolls everything back) |
-| d. inspect | effective-privilege inspection from the admin connection (for the role) and from the role's own session. Catalog functions only: nothing is attempted against `ibvs`, no production table is read |
-| e. seed | bounded synthetic data as `ibvs_staging_app` (section 6); credentials go to `.local/staging/credentials-<timestamp>.txt`, readable by your Windows user only, git-ignored; never printed |
-| f. Vercel | Preview-only entries via the REST API (section 4/5) |
+| d. inspect | effective-privilege inspection from the admin connection (for the role) and from the role's own session, plus a whole-database sweep. Catalog functions only: nothing is attempted against `ibvs` |
+| e. Vercel | Preview-only entries via the REST API (sections 4 and 5). The `BETTER_AUTH_SECRET` is stored in Vercel **before** the seed enrols authenticators with it |
+| f. seed | bounded synthetic data as `ibvs_staging_app` (section 6); credentials are appended to `.local/staging/credentials.txt` as each account is created (current Windows user only, git-ignored, never printed) |
 | g. summary | pass/fail counts, no secrets |
 
-### Fallback: manual steps (what the script automates)
+**Local protected state.** `.local/staging/secret-state` holds the Preview `BETTER_AUTH_SECRET` and the staging role
+password. It is created with a current-user-only ACL (`%SystemRoot%\System32\icacls.exe`), is git-ignored, is never printed
+or logged, and is written **before** a value is used anywhere, so a failed run cannot lose a secret that was already used. A
+re-run reuses it. If you delete it while the role exists, a run with Vercel enabled rotates the password and the secret and
+updates Vercel in the same run; `-SkipVercel` refuses instead of leaving Preview with a stale password. Treat the file like the
+credentials themselves and delete it when the staging environment is retired.
+
+**TLS.** `staging-setup.ps1` sets `NODE_EXTRA_CA_CERTS` to `db\certs\supabase-ca.crt` when it is not already set (checked to
+exist), and restores the previous value afterwards. Certificate verification is never disabled (`rejectUnauthorized` stays
+true); any host other than localhost requires TLS. The direct host `db.<ref>.supabase.co` is IPv6-only and does not work from
+Vercel: use the **session pooler** host for the administrative URL so the derived `DATABASE_URL` works for Preview.
+
+**Environment limitation.** While the script runs, the secrets are plaintext in the PowerShell process and in the environment
+of the child Node process; that is how the child receives them. They are never written to disk or put on a command line, and
+are removed in `finally`. A `VERCEL_TOKEN` that already existed in your session is restored, not deleted. The seed child gets
+an allow-listed environment (no administrative URL, no Vercel token, no production settings).
+
+**Pre-flight warnings** (not failures): Node other than 24.x, and uncommitted changes under `scripts/` or `db/`.
+
+### Fallback: running the pieces by hand
+
+Only the Node runners are supported by hand. Do not put a connection string or password on a command line and do not use
+`psql` with one. Set the connection string through the hidden prompt of `staging-setup.ps1` (preferred), or keep it in a
+`pgpass` file or `PGPASSWORD` of your own if you choose to use `psql` yourself; then:
 
 ```powershell
-$env:STAGING_ADMIN_DATABASE_URL = Read-Host "admin connection string" # visible; use the script for hidden input
-psql $env:STAGING_ADMIN_DATABASE_URL -v ON_ERROR_STOP=1 -f db/staging/provision-staging.sql
-psql $env:STAGING_ADMIN_DATABASE_URL            # then at the prompt:  \password ibvs_staging_app   (interactive)
 npx tsx scripts/staging-migrate.ts --dry-run     # prints the plan, no connection
-npx tsx scripts/staging-migrate.ts
-psql $env:STAGING_ADMIN_DATABASE_URL -v ON_ERROR_STOP=1 -f db/staging/seed-organizations.sql
 npx tsx scripts/staging-verify-isolation.ts --admin
-$env:STAGING_DATABASE_URL = "<staging role connection string>"
-npx tsx scripts/staging-verify-isolation.ts
 ```
 
 Do not use `npm run db:*`, `user:*` or `org:*` for staging: they load production settings.
@@ -131,11 +161,23 @@ The script creates these entries with target `preview` only (secrets as type `se
 |---|---|---|
 | `DATABASE_URL` | the staging role's connection string, built in memory | sensitive. Host and database from your admin connection, port 5432 on the Supabase pooler unless `-AppPort`; user `ibvs_staging_app` (or `ibvs_staging_app.<project-ref>` on the Supabase pooler); password URL-encoded. No `sslmode` (the app enforces verified TLS) |
 | `DATABASE_SCHEMA` | `ibvs_staging` | |
-| `BETTER_AUTH_SECRET` | 48 random bytes, newly generated | sensitive; never reused from production. A re-run keeps the existing value (it cannot be read, and rotating it would invalidate enrolled authenticators). Rotate manually with `[Convert]::ToBase64String((1..48 \| % { Get-Random -Maximum 256 }))` pasted into Vercel, never into chat |
+| `BETTER_AUTH_SECRET` | 48 random bytes from a cryptographic generator, created once and kept in `.local/staging/secret-state` | sensitive (an existing plain Preview entry is converted); never reused from production. It encrypts the TOTP secrets, so the seed enrols authenticators only after Vercel holds it, and every re-run writes the same stored value |
 | `BETTER_AUTH_URL` | your stable Preview origin | see below |
-| `DATABASE_POOL_MAX` | `2` | keep at 2-3 (section 8) |
+| `DATABASE_POOL_MAX` | `2` | section 8 explains why this is tight against the role's connection limit |
 | `IBVS_EVIDENCE_STORE` | `database` | explicit, so even a leaked bucket setting cannot point Preview at production storage |
-| sign-in / GPS settings | only when not already inherited by Preview | `IBVS_REQUIRE_SIGN_IN=true` by default; `NEXT_PUBLIC_IBVS_LOCATION_*`, `IBVS_GPS_PROMOTION_MAX_ACCURACY_M`, `IBVS_REQUIRE_ADMIN_MFA` only if you pass `-PreviewSetting`. They must equal production: they define the GPS rules and must not be weakened. Defaults in code are 100 m radius, 100 m accuracy, 100 m source uncertainty, 30 s age |
+| sign-in / GPS settings | fail closed (below) | `IBVS_REQUIRE_SIGN_IN` (resolves to true on Preview), `NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M`, `_MAX_ACCURACY_M`, `_MAX_SOURCE_UNCERTAINTY_M`, `_MAX_AGE_MS` and `IBVS_GPS_PROMOTION_MAX_ACCURACY_M`. They define the GPS rules and must equal production. Defaults in code are 100 m radius, 100 m accuracy, 100 m source uncertainty, 30 s age |
+
+**GPS and sign-in parity fails closed.** An entry Preview inherits is accepted as is. An entry scoped away from Preview
+(production only) is copied to a Preview-only entry when its value is readable (type plain); when it is sensitive and
+unreadable the run stops (BLOCKED) and asks you to supply the same value with `-PreviewSettingKeys`/`-PreviewSettingValues`.
+A supplied value that differs from a readable production value is a blocker unless `-AllowDifferentGpsSettings` is given
+(then a loud warning says Preview will not match production). Nothing is ever loosened silently. `IBVS_REQUIRE_ADMIN_MFA` is
+not propagated: no code on this head reads it, so setting it would only suggest a control that does not exist.
+
+**Vercel API behaviour.** Every call has a timeout; HTTP 429 is retried honouring `Retry-After`; a paginated entry list stops
+the run instead of acting on a partial view; the list is read again immediately before every write; secrets are always sent
+as type `sensitive` (an existing plain Preview entry is converted); a create that conflicts (409) is re-listed and either
+updated (when the conflicting entry is Preview-only) or reported.
 
 `IBVS_ALLOW_LOCAL_DB` must be absent from Preview. `DATABASE_MIGRATION_URL` and every `IBVS_EVIDENCE_*` entry must not be
 available to Preview either (they would point Preview at production storage or a privileged connection). The script reports
@@ -172,9 +214,11 @@ store. Bounds: at most 300 sites (default 140), 30 visits (default 6), 20 MB evi
 because production grants the application no INSERT on `organizations`), three administrators/supervisors (two in
 organisation A for dual control), four workers, sites near Baghdad, Basra, Erbil and Najaf, assignments, and generated JPEGs
 with valid EXIF GPS at the site (gallery originals through the real verification path). Addresses end in
-`@staging.ibvs.invalid`. TOTP is enrolled for the administrators when the Preview `BETTER_AUTH_SECRET` is supplied to the
-seed (the setup run does this); otherwise administrators enrol on first sign-in. Passwords, TOTP secrets and backup codes are
-generated per run and written only to the restricted credentials file. Delete the file when finished.
+`@staging.ibvs.invalid`. TOTP is enrolled for the administrators with the stored `BETTER_AUTH_SECRET`, which Vercel already holds by
+then. Passwords, TOTP secrets and backup codes are generated and appended to the restricted credentials file as each account is
+created (nothing is printed). A completed seed is recorded by the setup (a `seed:synthetic-v1` row in `ibvs_staging.schema_migrations`);
+accounts without that record mean an interrupted run, which stops with exit code 4 and the recovery steps in section 11.
+Delete the credentials file when finished.
 
 **Evidence storage.** `createEvidenceStoreFromEnv` chooses `IBVS_EVIDENCE_STORE`, else on hosted builds (`NODE_ENV=production`)
 the `database` store unless `IBVS_EVIDENCE_S3_BUCKET` is set. With no `IBVS_EVIDENCE_*` entries in Preview, evidence is
@@ -199,9 +243,13 @@ Preview-only `IBVS_EVIDENCE_S3_*` entries; it is not required and nothing here c
 
 `ibvs_staging_app` has `CONNECTION LIMIT 3`, `statement_timeout 30s`, `lock_timeout 5s`,
 `idle_in_transaction_session_timeout 30s`, `search_path = ibvs_staging, extensions, public`. With `DATABASE_POOL_MAX=2`, one
-serverless instance holds at most 2; use the pooled (Supavisor) connection string so many Preview instances share a few real
+serverless instance holds at most 2, which is tight against a limit of 3: two concurrent Preview instances can already
+exhaust it, and the third caller waits or errors. Lower `DATABASE_POOL_MAX` to 1 if you see "too many connections" (the app
+then serialises its queries), or raise the limit deliberately. Use the pooled (Supavisor) connection string so many Preview instances share a few real
 connections, and avoid concurrent Preview deployments hammering it. Staging connections are counted against the same Supabase
 project limit as production, so 3 is the ceiling the kit adds. Raise it only deliberately: `ALTER ROLE ibvs_staging_app CONNECTION LIMIT n;`.
+Supavisor may reject `statement_timeout` sent as a connection startup parameter; the role-level `ALTER ROLE ... SET statement_timeout`
+that provisioning applies is the fallback and is what actually protects the database.
 
 ## 9. Rollback
 
@@ -214,7 +262,7 @@ DROP ROLE ibvs_staging_app;
 ```
 
 Then delete the Preview-only Vercel entries (and, if you used the flag, re-add Preview to the narrowed entries if you want
-Preview to inherit them again), and remove `.local/staging/credentials-*.txt`.
+Preview to inherit them again), and remove `.local/staging/credentials.txt` and `.local/staging/secret-state`.
 
 ## 10. What local tests prove, and what they cannot
 
@@ -230,3 +278,37 @@ PGlite has a single superuser session, so the role is exercised through `SET ROL
 password, `CONNECTION LIMIT` enforcement, that the role cannot `SET ROLE` to others (a superuser session always can), the
 pooler and TLS, Supabase's own event triggers/default privileges, PostGIS, or the Vercel API. The owner-run inspection
 (step d) covers these on the hosted database through catalog evaluation (`pg_has_role`, role attributes, `pgrst.db_schemas`).
+
+## 11. Recovery: the state each step leaves and what to do
+
+Every step is re-runnable; re-run the same command after fixing the cause. Nothing secret is lost between runs because the
+secret and the role password are stored in `.local/staging/secret-state` before they are used.
+
+| Stopped at | State left | What to do |
+|---|---|---|
+| a. preflight / Vercel plan / confirmation | nothing changed anywhere | follow the printed instructions (for example narrow an overlapping entry, supply an unreadable GPS value), re-run |
+| b. provision | schema and role exist or the transaction rolled back; the role may have no password yet | re-run; the stored password is applied again |
+| c. migrate | rolled back as one transaction, or complete; `ibvs` fingerprint unchanged (a difference aborts) | re-run |
+| d. inspect | database complete, nothing seeded or published | read the FAIL lines, fix, re-run |
+| e. Vercel | database complete; some Preview entries may exist | re-run: entries are updated in place from the stored values; a blocked plan lists the exact dashboard edit |
+| f. seed | accounts created so far are in `.local/staging/credentials.txt`; no completion record | exit code 4 on re-run. Use `-ResetStagingSchema` (drops and rebuilds ONLY `ibvs_staging`, typed confirmation, `ibvs` untouched), then the run seeds from scratch with new credentials; the TOTP enrolments of the dropped accounts disappear with them |
+| g. summary | complete | none |
+
+Other cases: lost `secret-state` while the role exists: run with Vercel enabled (password and secret are rotated and written to
+Vercel in the same run) or use `-RotateRolePassword`; an enrolled authenticator from before the loss needs `-ResetStagingSchema`.
+`-SkipVercel` never rotates anything. Ctrl+C at any point behaves like a failure at that step.
+
+## 12. Closed audit findings (staging kit audit)
+
+* PUBLIC default EXECUTE on `ibvs` functions is information only while the role has no USAGE on `ibvs` (the functions are listed);
+  it fails if the role does have USAGE. PGlite fixture `buildProductionRealOrder` builds production in the documented manual
+  order and proves provisioning succeeds and the fingerprint is unchanged.
+* The PostgreSQL 16+ ADMIN OPTION membership the creating admin receives on the new role (INHERIT and SET false) is ignored;
+  any other membership still fails.
+* Whole-database sweep (role side and admin side): readable relations outside `ibvs_staging`, views over `ibvs` relations (direct or
+  through other views, FAIL unless `security_invoker`), executable SECURITY DEFINER functions (FAIL when the definition mentions
+  `ibvs`, otherwise listed with owner for review).
+* Rewrite and guard are case-insensitive; forms that cannot be rewritten safely (`public.ibvs.t`, `"IBVS"`) stop the run. Migrations
+  run as the administrative role (a dedicated migration role without rights on `ibvs` was not adopted: it would need object-owner
+  privileges for the grants and extension steps); the compensating controls are the text guard, the `SET LOCAL search_path` and the
+  fingerprint comparison with rollback.

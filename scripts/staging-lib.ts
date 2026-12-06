@@ -194,7 +194,8 @@ export async function stagingMigrate(conn: Conn, plan: PlanStep[], options: Migr
     await conn.exec(`CREATE TABLE IF NOT EXISTS ${STAGING_SCHEMA}.schema_migrations(name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`);
     const recorded = new Set((await conn.query(`SELECT name FROM ${STAGING_SCHEMA}.schema_migrations`)).rows.map((r) => r.name as string));
     const known = new Set(plan.filter((s) => s.kind === "migration").map((s) => s.name));
-    for (const name of recorded) if (!known.has(name)) throw new Error(`Unexpected migration recorded in ${STAGING_SCHEMA}: ${name}`);
+    // "seed:..." rows are completion markers written by the setup after a finished seed; they are not migrations.
+    for (const name of recorded) if (!known.has(name) && !name.startsWith("seed:")) throw new Error(`Unexpected migration recorded in ${STAGING_SCHEMA}: ${name}`);
 
     const summary: MigrateSummary = { applied: [], skipped: [], spatial: "skipped (postgis not installed)", grants: "applied", stagingObjects: {}, fingerprintUnchanged: true, productionObjectCount: before.counts.relations };
     for (const step of plan) {

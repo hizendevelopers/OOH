@@ -4,7 +4,7 @@
 // or sent: only names, ids and targets are used.
 import { STAGING_ROLE } from "./staging-lib";
 
-export type VercelEnv = { id: string; key: string; target: string[]; type?: string; gitBranch?: string | null };
+export type VercelEnv = { id: string; key: string; target: string[]; type?: string; gitBranch?: string | null; value?: string };
 export type Desired = { key: string; value: string; type: "plain" | "sensitive" };
 export type Action =
   | { op: "narrow"; id: string; key: string; from: string[]; to: string[]; reason: string }
@@ -22,6 +22,8 @@ export function normaliseEnvs(raw: unknown): VercelEnv[] {
     target: asTargets(e.target),
     type: typeof e.type === "string" ? e.type : undefined,
     gitBranch: (e.gitBranch as string | null | undefined) ?? null,
+    // Only plain entries have a readable value; sensitive and encrypted values are never returned or kept.
+    value: e.type === "plain" && typeof e.value === "string" ? e.value : undefined,
   }));
 }
 const previewOnly = (e: VercelEnv) => e.target.length === 1 && e.target[0] === "preview" && !e.gitBranch;
@@ -34,13 +36,13 @@ export const forbiddenInPreview = (key: string) =>
   key === "IBVS_ALLOW_LOCAL_DB" || key === "DATABASE_MIGRATION_URL" || key.startsWith("IBVS_EVIDENCE_");
 
 // Settings that define the GPS rules or sign-in: they must reach Preview with production's values.
+// (IBVS_REQUIRE_ADMIN_MFA is deliberately absent: no code on this head reads it.)
 export const SHARED_SETTINGS = [
   "NEXT_PUBLIC_IBVS_LOCATION_RADIUS_M",
   "NEXT_PUBLIC_IBVS_LOCATION_MAX_ACCURACY_M",
   "NEXT_PUBLIC_IBVS_LOCATION_MAX_SOURCE_UNCERTAINTY_M",
   "NEXT_PUBLIC_IBVS_LOCATION_MAX_AGE_MS",
   "IBVS_GPS_PROMOTION_MAX_ACCURACY_M",
-  "IBVS_REQUIRE_ADMIN_MFA",
   "IBVS_REQUIRE_SIGN_IN",
 ] as const;
 
@@ -86,7 +88,7 @@ export function planVercelEnv(existing: VercelEnv[], desired: Desired[], options
     const matches = existing.filter((e) => e.key === key);
     if (!matches.length) plan.notes.push(`${key}: not set anywhere (code default applies)`);
     else if (matches.some(hasPreview)) plan.notes.push(`${key}: inherited by Preview (value not read)`);
-    else plan.notes.push(`${key}: set for ${matches.flatMap((m) => m.target).join("+")} but NOT Preview; supply it with -PreviewSetting so Preview uses the same GPS/sign-in rules`);
+    else plan.notes.push(`${key}: set for ${matches.flatMap((m) => m.target).join("+")} but NOT Preview; supply it with -PreviewSettingKeys/-PreviewSettingValues so Preview uses the same GPS/sign-in rules`);
   }
   return plan;
 }
@@ -95,13 +97,63 @@ export function verifyNarrowed(after: VercelEnv[], action: Extract<Action, { op:
   const e = after.find((x) => x.id === action.id);
   return !!e && e.target.includes("production") && !e.target.includes("preview") && e.key === action.key;
 }
-export function sharedSettingsToCreate(existing: VercelEnv[], supplied: Record<string, string>): Desired[] {
-  const out: Desired[] = [];
+export type SharedResult = { desired: Desired[]; blockers: string[]; warnings: string[] };
+export const GPS_KEYS = SHARED_SETTINGS.filter((k) => k !== "IBVS_REQUIRE_SIGN_IN");
+// Fail-closed handling of the GPS and sign-in rules. Preview must end up with the same rules as production:
+//  - an entry that Preview inherits (shared target) is accepted; a supplied value that differs from a readable one is a blocker;
+//  - an entry scoped away from Preview is copied to a Preview-only entry when its value is readable (plain type), else the owner
+//    must supply the value; a supplied value that differs from a readable production value is a blocker;
+//  - -AllowDifferentGpsSettings turns the difference blockers into loud warnings.
+export function sharedSettingsPlan(existing: VercelEnv[], supplied: Record<string, string>, options: { allowDifferent: boolean }): SharedResult {
+  const out: SharedResult = { desired: [], blockers: [], warnings: [] };
+  const differ = (key: string, why: string) => {
+    if (options.allowDifferent) out.warnings.push(`${key}: ${why}; allowed by -AllowDifferentGpsSettings (Preview will NOT match production)`);
+    else out.blockers.push(`${key}: ${why}; use the same value as production or pass -AllowDifferentGpsSettings`);
+  };
   for (const key of SHARED_SETTINGS) {
-    const covered = existing.some((e) => e.key === key && hasPreview(e) && !previewOnly(e));
-    if (covered) continue;
-    const value = supplied[key] ?? (key === "IBVS_REQUIRE_SIGN_IN" ? "true" : undefined);
-    if (value !== undefined) out.push({ key, value, type: "plain" });
+    const entries = existing.filter((e) => e.key === key);
+    const inherited = entries.filter((e) => hasPreview(e) && !previewOnly(e));
+    const own = entries.find(previewOnly);
+    const production = entries.filter((e) => e.target.includes("production") && !hasPreview(e));
+    const given = supplied[key];
+    const readable = [...inherited, ...production].find((e) => e.value !== undefined)?.value;
+    if (given !== undefined && readable !== undefined && given !== readable) differ(key, "the supplied value differs from production's readable value");
+    if (inherited.length) {
+      if (key === "IBVS_REQUIRE_SIGN_IN" && readable !== undefined && readable !== "true") out.blockers.push(`${key}: production value is not true; Preview must require sign-in`);
+      continue;
+    }
+    if (own) {
+      if (given !== undefined) out.desired.push({ key, value: given, type: "plain" });
+      continue;
+    }
+    if (given !== undefined) {
+      out.desired.push({ key, value: given, type: "plain" });
+      continue;
+    }
+    if (key === "IBVS_REQUIRE_SIGN_IN") {
+      out.desired.push({ key, value: "true", type: "plain" });
+      continue;
+    }
+    if (production.length) {
+      const entry = production.find((e) => e.value !== undefined);
+      if (entry?.value !== undefined) out.desired.push({ key, value: entry.value, type: "plain" });
+      else out.blockers.push(`${key}: exists for ${production.flatMap((e) => e.target).join("+")} but is not readable (sensitive) and not inherited by Preview; supply the same value with -PreviewSettingKeys/-PreviewSettingValues`);
+    }
+  }
+  return out;
+}
+export function parsePreviewSettings(keys: string[] = [], values: string[] = [], combined = ""): Record<string, string> {
+  const out: Record<string, string> = {};
+  const add = (k: string, v: string) => {
+    if (!(SHARED_SETTINGS as readonly string[]).includes(k)) throw new Error(`Unknown preview setting "${k}". Allowed: ${SHARED_SETTINGS.join(", ")}`);
+    out[k] = v;
+  };
+  if (keys.length !== values.length) throw new Error("-PreviewSettingKeys and -PreviewSettingValues must have the same number of items");
+  keys.forEach((k, i) => add(k.trim(), values[i]));
+  for (const pair of combined.split(";").map((x) => x.trim()).filter(Boolean)) {
+    const at = pair.indexOf("=");
+    if (at < 1) throw new Error(`Invalid preview setting "${pair}" (use KEY=VALUE)`);
+    add(pair.slice(0, at).trim(), pair.slice(at + 1));
   }
   return out;
 }
@@ -145,21 +197,36 @@ export function validatePreviewOrigin(origin: string) {
 }
 
 // ---- REST client ----------------------------------------------------------------------------------------
-export class VercelClient {
+export interface VercelLike {
+  names(): Promise<{ project: string; team: string }>;
+  list(): Promise<VercelEnv[]>;
+  upsertPreview(key: string, value: string, type: "plain" | "sensitive"): Promise<"created" | "updated">;
+  setTargets(id: string, target: string[]): Promise<unknown>;
+}
+export class VercelClient implements VercelLike {
   constructor(
     private token: string,
     private projectId: string,
     private teamId?: string,
     private base = "https://api.vercel.com",
+    private doFetch: typeof fetch = fetch,
+    private timeoutMs = 20000,
+    private sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
   ) {}
-  private async call(method: string, path: string, body?: unknown) {
+  private async call(method: string, path: string, body?: unknown, attempt = 0): Promise<any> {
     const url = new URL(this.base + path);
     if (this.teamId) url.searchParams.set("teamId", this.teamId);
-    const response = await fetch(url, {
+    const response = await this.doFetch(url, {
       method,
       headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
+    if (response.status === 429 && attempt < 3) {
+      const wait = Math.min(Math.max(Number(response.headers.get("retry-after")) || 1, 0), 30);
+      await this.sleep(wait * 1000);
+      return this.call(method, path, body, attempt + 1);
+    }
     const text = await response.text();
     let json: any = {};
     try {
@@ -167,17 +234,47 @@ export class VercelClient {
     } catch {
       /* non-JSON error body */
     }
-    if (!response.ok) throw new Error(`Vercel API ${method} ${path.replace(/\/env\/[^/?]+/, "/env/<id>")} failed: HTTP ${response.status} ${json?.error?.code ?? ""} ${redact(String(json?.error?.message ?? "").slice(0, 200), [this.token])}`.trim());
+    if (!response.ok) {
+      const error: Error & { status?: number } = new Error(`Vercel API ${method} ${path.replace(/\/env\/[^/?]+/, "/env/<id>")} failed: HTTP ${response.status} ${json?.error?.code ?? ""} ${redact(String(json?.error?.message ?? "").slice(0, 200), [this.token])}`.trim());
+      error.status = response.status;
+      throw error;
+    }
     return json;
   }
+  async names() {
+    const project = await this.call("GET", `/v9/projects/${encodeURIComponent(this.projectId)}`);
+    let team = "(personal account)";
+    if (this.teamId) team = String((await this.call("GET", `/v2/teams/${encodeURIComponent(this.teamId)}`))?.name ?? this.teamId);
+    return { project: String(project?.name ?? this.projectId), team };
+  }
+  // Fails when the API reports another page: a partial list could hide an overlapping production entry.
   async list(): Promise<VercelEnv[]> {
-    return normaliseEnvs(await this.call("GET", `/v10/projects/${encodeURIComponent(this.projectId)}/env`));
+    const json = await this.call("GET", `/v10/projects/${encodeURIComponent(this.projectId)}/env`);
+    if (json?.pagination?.next) throw new Error("Vercel returned a paginated environment list; refusing to continue on a partial view");
+    return normaliseEnvs(json);
   }
-  create(key: string, value: string, type: "plain" | "sensitive") {
-    return this.call("POST", `/v10/projects/${encodeURIComponent(this.projectId)}/env`, { key, value, type, target: ["preview"] });
-  }
-  setValue(id: string, value: string) {
-    return this.call("PATCH", `/v9/projects/${encodeURIComponent(this.projectId)}/env/${encodeURIComponent(id)}`, { value });
+  // Re-lists right before the write, so a concurrent dashboard edit is seen; a 409 on create re-lists and updates instead.
+  async upsertPreview(key: string, value: string, type: "plain" | "sensitive") {
+    const patch = async (e: VercelEnv) => {
+      // Secrets are forced to the sensitive type, including an existing plain Preview entry.
+      await this.call("PATCH", `/v9/projects/${encodeURIComponent(this.projectId)}/env/${encodeURIComponent(e.id)}`, type === "sensitive" ? { value, type } : { value });
+    };
+    const current = async () => (await this.list()).find((e) => e.key === key && previewOnly(e));
+    const found = await current();
+    if (found) {
+      await patch(found);
+      return "updated" as const;
+    }
+    try {
+      await this.call("POST", `/v10/projects/${encodeURIComponent(this.projectId)}/env`, { key, value, type, target: ["preview"] });
+      return "created" as const;
+    } catch (error) {
+      if ((error as { status?: number }).status !== 409) throw error;
+      const again = await current();
+      if (!again) throw new Error(`${key}: Vercel reports a conflicting entry that is not a Preview-only entry; resolve it in the dashboard`);
+      await patch(again);
+      return "updated" as const;
+    }
   }
   setTargets(id: string, target: string[]) {
     return this.call("PATCH", `/v9/projects/${encodeURIComponent(this.projectId)}/env/${encodeURIComponent(id)}`, { target });
