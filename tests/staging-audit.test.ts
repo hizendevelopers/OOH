@@ -380,9 +380,29 @@ describe("items 14, 20: the Vercel client (stubbed fetch)", () => {
     const bad = make([json({ envs: [] }), json({ error: { code: "ENV_ALREADY_EXISTS" } }, 409), json({ envs: [{ id: "e9", key: "DATABASE_SCHEMA", target: ["production", "preview"], type: "plain" }] })]);
     await expect(bad.client.upsertPreview("DATABASE_SCHEMA", "ibvs_staging", "plain")).rejects.toThrow(/conflicting entry/);
   });
+  it("says which layer refused: a rejected token, the team, or the project; no message carries the token", async () => {
+    const badToken = make([json({ error: { code: "forbidden", message: "tok is invalid" } }, 401)]);
+    await expect(badToken.client.names()).rejects.toThrow(/rejected the API token \(HTTP 401\)/);
+    await expect(make([json({ error: { message: "tok is invalid" } }, 401)]).client.names()).rejects.not.toThrow(/tok is/);
+    // a project-scoped token cannot read the team record: accepted, the project check still decides
+    const scoped = make([json({ id: "u" }), json({ error: { code: "team_unauthorized", message: "Not authorized" } }, 403), json({ name: "ooh" })]);
+    expect(await scoped.client.names()).toEqual({ project: "ooh", team: expect.stringContaining("team") });
+    const noTeam = make([json({ id: "u" }), json({ error: { code: "not_found" } }, 404)]);
+    await expect(noTeam.client.names()).rejects.toThrow(/HTTP 404/);
+    const noProject = make([json({ id: "u" }), json({ name: "T" }), json({ error: { code: "forbidden", message: "Not authorized" } }, 403)]);
+    await expect(noProject.client.names()).rejects.toThrow(/Check "project access" failed/);
+    // a non-401 answer on the token-only check does not stop the run on its own
+    const lenient = make([json({}, 403), json({ name: "T" }), json({ name: "P" })]);
+    expect(await lenient.client.names()).toEqual({ project: "P", team: "T" });
+  });
   it("reads project and team names, and keeps only plain values", async () => {
-    const t = make([json({ name: "ibvs-web" }), json({ name: "My Team" })]);
+    const t = make([json({ id: "u" }), json({ name: "My Team" }), json({ name: "ibvs-web" })]);
     expect(await t.client.names()).toEqual({ project: "ibvs-web", team: "My Team" });
+    // read-only, and the team id is on every request except the token-only check
+    expect(t.calls.map((c) => c.method)).toEqual(["GET", "GET", "GET"]);
+    expect(t.calls[0].url).not.toContain("teamId=");
+    expect(t.calls[1].url).toContain("teamId=team");
+    expect(t.calls[2].url).toContain("teamId=team");
     const [plain, secret] = normaliseEnvs({ envs: [{ id: "1", key: "A", type: "plain", target: ["preview"], value: "x" }, { id: "2", key: "B", type: "sensitive", target: ["preview"], value: "leak" }] });
     expect(plain.value).toBe("x");
     expect(secret.value).toBeUndefined();

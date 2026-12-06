@@ -217,9 +217,9 @@ export class VercelClient implements VercelLike {
     private timeoutMs = 20000,
     private sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
   ) {}
-  private async call(method: string, path: string, body?: unknown, attempt = 0): Promise<any> {
+  private async call(method: string, path: string, body?: unknown, attempt = 0, withTeam = true): Promise<any> {
     const url = new URL(this.base + path);
-    if (this.teamId) url.searchParams.set("teamId", this.teamId);
+    if (this.teamId && withTeam) url.searchParams.set("teamId", this.teamId);
     const response = await this.doFetch(url, {
       method,
       headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
@@ -229,7 +229,7 @@ export class VercelClient implements VercelLike {
     if (response.status === 429 && attempt < 3) {
       const wait = Math.min(Math.max(Number(response.headers.get("retry-after")) || 1, 0), 30);
       await this.sleep(wait * 1000);
-      return this.call(method, path, body, attempt + 1);
+      return this.call(method, path, body, attempt + 1, withTeam);
     }
     const text = await response.text();
     let json: any = {};
@@ -245,10 +245,48 @@ export class VercelClient implements VercelLike {
     }
     return json;
   }
+  // Read-only checks, in order, each reported on its own so a 401/403 says WHICH layer refused: the token itself, the team, or the project.
+  // Nothing here writes, and no message contains the token.
   async names() {
-    const project = await this.call("GET", `/v9/projects/${encodeURIComponent(this.projectId)}`);
+    const step = async <T>(what: string, hint: string, run: () => Promise<T>): Promise<T> => {
+      try {
+        return await run();
+      } catch (error) {
+        const status = (error as { status?: number }).status;
+        if (status === 401 || status === 403 || status === 404) {
+          const wrapped: Error & { status?: number } = new Error(`${(error as Error).message}\n  Check "${what}" failed. ${hint}`);
+          wrapped.status = status;
+          throw wrapped;
+        }
+        throw error;
+      }
+    };
+    // 1. The token alone (no team parameter): only a rejected token (401) stops here.
+    try {
+      await this.call("GET", "/v2/user", undefined, 0, false);
+    } catch (error) {
+      if ((error as { status?: number }).status === 401) {
+        throw new Error("Vercel rejected the API token (HTTP 401): it is invalid, expired or revoked. Create a new token at Vercel > Account Settings > Tokens and enter it when asked (a VERCEL_TOKEN already set in your shell is ignored unless you pass -UseExistingVercelToken).");
+      }
+    }
+    // 2. The team, with the teamId parameter.
     let team = "(personal account)";
-    if (this.teamId) team = String((await this.call("GET", `/v2/teams/${encodeURIComponent(this.teamId)}`))?.name ?? this.teamId);
+    if (this.teamId) {
+      // A token limited to one project (least privilege) cannot read the team record: that is accepted, the team id still
+      // scopes every request, and the project check below is what proves access. Any other refusal still stops the run.
+      try {
+        const t = await this.call("GET", `/v2/teams/${encodeURIComponent(this.teamId)}`);
+        team = String(t?.name ?? this.teamId);
+      } catch (error) {
+        const status = (error as { status?: number }).status;
+        if (status !== 403) throw error;
+        team = `${this.teamId} (name not readable with this project-scoped token)`;
+      }
+    }
+    // 3. The project, with the same teamId parameter.
+    const project = await step("project access", `The project id or name may be wrong, it may belong to another team, or the token's scope may not include this project (create the token with scope Hizen, or the ooh project). Use the id (prj_...) or exact name from the project's Settings > General.`, () =>
+      this.call("GET", `/v9/projects/${encodeURIComponent(this.projectId)}`),
+    );
     return { project: String(project?.name ?? this.projectId), team };
   }
   // Fails when the API reports another page: a partial list could hide an overlapping production entry.

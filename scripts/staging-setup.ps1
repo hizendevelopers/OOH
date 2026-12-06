@@ -69,6 +69,7 @@
 param(
   [switch]$WhatIf,
   [switch]$SkipVercel,
+  [switch]$UseExistingVercelToken,
   [string]$VercelProjectId,
   [string]$VercelTeamId,
   [string]$PreviewOrigin,
@@ -155,12 +156,19 @@ try {
     $env:STAGING_ADMIN_DATABASE_URL = ConvertFrom-Secure $admin
     if ($env:STAGING_ADMIN_DATABASE_URL -notmatch '^postgres(ql)?://') { throw 'That is not a postgresql:// connection string.' }
     if (-not $SkipVercel) {
-      if (-not $env:VERCEL_TOKEN) {
-        $token = Read-Host 'Vercel API token (input hidden)' -AsSecureString
-        $env:VERCEL_TOKEN = ConvertFrom-Secure $token
+      # An ambient VERCEL_TOKEN (often stale) is NEVER used silently: a fresh token is always asked for, unless -UseExistingVercelToken.
+      if (-not ($UseExistingVercelToken -and $env:VERCEL_TOKEN)) {
+        Remove-Item Env:VERCEL_TOKEN -ErrorAction SilentlyContinue
+        $token = Read-Host 'Vercel API token (input hidden; a fresh one from Vercel > Account Settings > Tokens)' -AsSecureString
+        $env:VERCEL_TOKEN = (ConvertFrom-Secure $token).Trim().Trim('"').Trim("'")
+        if (-not $env:VERCEL_TOKEN) { throw 'No Vercel token was entered.' }
+      } else {
+        Write-Host 'Using the VERCEL_TOKEN already set in this session (-UseExistingVercelToken).'
       }
       if (-not $VercelProjectId) { $VercelProjectId = Read-Host 'Vercel project id or name' }
       if (-not $VercelTeamId) { $VercelTeamId = Read-Host 'Vercel team id (team_..., blank for a personal account)' }
+      $VercelProjectId = "$VercelProjectId".Trim()
+      $VercelTeamId = "$VercelTeamId".Trim()
       if (-not $PreviewOrigin) {
         $PreviewOrigin = Read-Host 'Stable Preview origin (https://..., no trailing slash)'
         $nodeArgs += "--preview-origin=$PreviewOrigin"
