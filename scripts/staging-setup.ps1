@@ -52,8 +52,11 @@
   Needed only when .local\staging\secret-state is missing while a Preview BETTER_AUTH_SECRET, a seeded staging schema or
   enrolled administrator TOTP already exists: a new secret is created and enrolled TOTP stops working. Default OFF.
 .PARAMETER AllowReadableRelations
-  schema.name list (array or comma separated) of tables/views/functions outside ibvs_staging that the staging role may
-  read, reviewed by you, so the whole-database sweep does not fail on them. PostGIS objects are already allowed.
+  Entries reviewed by you so the whole-database sweep does not fail on them: schema.name for a table/view (name based), or
+  schema.fn(argtypes) for a SECURITY DEFINER function (full identity, e.g. 'public.fn(integer,text)'; quote it because of
+  the comma; a bare name never allow-lists a function and fails when the function has overloads). Entries are reported
+  verbatim. PostGIS / pg_stat_statements default entries are trusted only after the catalogs confirm they belong to the
+  extension and are read-only for the staging role.
 .PARAMETER ResetStagingSchema
   Recovery from a partial seed: drops and rebuilds ONLY schema ibvs_staging after a typed confirmation.
 .PARAMETER Yes
@@ -125,8 +128,13 @@ if ($AllowDifferentGpsSettings) { $nodeArgs += '--allow-different-gps' }
 if ($RotateRolePassword) { $nodeArgs += '--rotate-role-password' }
 if ($ResetStagingSchema) { $nodeArgs += '--reset-staging-schema' }
 if ($AcceptSecretRotation) { $nodeArgs += '--accept-secret-rotation' }
-$relations = @($AllowReadableRelations | ForEach-Object { $_ -split ',' } | Where-Object { $_.Trim() })
-foreach ($r in $relations) { if ($r -notmatch '^[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*$') { throw "-AllowReadableRelations entries must look like schema.name (got '$r')." } }
+# Entries: schema.name (relation) or schema.fn(argtypes) (function, full identity; a bare name never allow-lists a function).
+# Commas inside parentheses belong to the argument list, so quote such an entry: 'public.fn(integer,text)'.
+$relations = @($AllowReadableRelations | ForEach-Object { $_ -split ',(?![^()]*\))' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+foreach ($r in $relations) {
+  $ident = '[A-Za-z_][A-Za-z0-9_$]*'
+  if ($r -notmatch "^$ident\.$ident$" -and $r -notmatch "^$ident\.$ident\([A-Za-z0-9_ .,\[\]]*\)$") { throw "-AllowReadableRelations entries must look like schema.name (relation) or schema.fn(argtypes) (function, full identity such as public.fn(integer,text) or public.fn()); got '$r'." }
+}
 if ($relations.Count) { $nodeArgs += "--allow-relations=$($relations -join ',')" }
 if ($PreviewOrigin) { $nodeArgs += "--preview-origin=$PreviewOrigin" }
 if ($AppPort) { $nodeArgs += "--app-port=$AppPort" }

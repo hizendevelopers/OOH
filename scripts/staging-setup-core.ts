@@ -19,6 +19,7 @@ import {
   describePlan,
   fingerprintProduction,
   generateSecret,
+  parseAllowEntries,
   renderReport,
   roleSideChecks,
   scramVerifier,
@@ -96,6 +97,7 @@ export function transportWarnings(adminUrl: string) {
 
 export async function runSetup(deps: SetupDeps): Promise<StepResult[]> {
   const { say, flags, admin: ac } = deps;
+  parseAllowEntries(flags.allowRelations ?? []); // throws on a malformed -AllowReadableRelations entry before anything runs
   const results: StepResult[] = [];
   const record = (name: string, ok: boolean, detail = "") => results.push({ name, ok, detail });
   const step = (id: string, title: string) => say(`\n== ${id}. ${title}`);

@@ -41,7 +41,7 @@ Switches:
 | `-RotateRolePassword` | rotate the staging role password now and update Vercel in the same run |
 | `-ResetStagingSchema` | recovery (section 11): drops and rebuilds ONLY `ibvs_staging`. It needs its own typed phrase, `RESET <last 4 characters of the project ref>` (just `RESET` when the URL carries no ref), different from the first-write answer |
 | `-AcceptSecretRotation` | needed only when `.local/staging/secret-state` is missing while something depends on it (see "Lost or corrupt local state" below). Default OFF |
-| `-AllowReadableRelations` | `schema.name` list (array or comma separated) of tables, views or functions outside `ibvs_staging` that the staging role may read, after you reviewed them; see the sweep below. PostGIS objects (`spatial_ref_sys`, `geometry_columns`, `geography_columns`, `pg_stat_statements*`) are allowed by default |
+| `-AllowReadableRelations` | `schema.name` (relation) or `schema.fn(argtypes)` (function, quoted) list of tables, views or functions outside `ibvs_staging` that the staging role may read, after you reviewed them; see the sweep below. PostGIS / `pg_stat_statements` objects are allowed by default only after catalog verification (see the sweep below); SECURITY DEFINER functions need the full identity `schema.fn(argtypes)` |
 
 The run is idempotent and resumable: re-run the same command at any time. Ctrl+C is safe: the run prints that it was
 interrupted, nothing secret is printed, and every step below is re-runnable (section 11 lists the state each step leaves).
@@ -64,7 +64,10 @@ or logged, and is written **before** a value is used anywhere, so a failed run c
 re-run reuses it. If you delete it while the role exists, a run with Vercel enabled rotates the password and the secret and
 updates Vercel in the same run; `-SkipVercel` refuses instead of leaving Preview with a stale password. Treat the file like the
 credentials themselves and delete it when the staging environment is retired. It is written to a temporary file with the same
-restricted ACL and renamed into place, so an interruption never leaves a truncated file.
+restricted ACL and renamed into place, so an interruption never leaves a truncated file. The temporary file is created
+exclusively (`wx`), restricted BEFORE any secret is written (if the restriction fails nothing is written), flushed before the
+rename and removed on any error. A leftover `secret-state.<pid>.tmp` from a crash is overwritten with zeros and deleted at the next
+start when its process is gone or it is older than 5 minutes; links are never followed and contents are never printed.
 
 **Lost or corrupt local state.** A file that exists but is unreadable or invalid (not JSON, no valid secret) stops the run
 before any change with a message that never shows its content: restore it from a backup, or move it aside. A missing file is
@@ -319,12 +322,30 @@ Vercel in the same run) or use `-RotateRolePassword`; an enrolled authenticator 
 * The PostgreSQL 16+ ADMIN OPTION membership the creating admin receives on the new role (INHERIT and SET false) is ignored;
   any other membership still fails.
 * Whole-database sweep (role side and admin side), now strict: ANY table, view, materialized view or foreign table outside
-  `ibvs_staging` that the role can read or write FAILS, unless it is extension-owned, a catalog object, on the default PostGIS
-  allow-list, or named by you with `-AllowReadableRelations schema.name` (the report then lists it as INFO). Views over `ibvs`
-  relations (direct or through other views) FAIL unless `security_invoker`. An executable SECURITY DEFINER function FAILS when its
-  definition mentions `ibvs` OR its owner can reach `ibvs` (any superuser-owned or `postgres`-owned definer qualifies, so review and
-  allow-list the ones you know are harmless); definers whose owner cannot reach `ibvs` are a warning. On a first real run, if the
-  sweep names something normal in `public`, review it, then add it with `-AllowReadableRelations` and re-run.
+  `ibvs_staging` that the role can read or write FAILS, unless it is a catalog object, owned by another extension, a verified
+  default allow-list entry, or named by you with `-AllowReadableRelations schema.name` (the report lists those verbatim as INFO).
+  Views over `ibvs` relations (direct or through other views) FAIL unless `security_invoker`.
+* Default allow-list (`public`/`extensions` `spatial_ref_sys`, `geometry_columns`, `geography_columns`, `pg_stat_statements`,
+  `pg_stat_statements_info`) is NOT trusted by name. An entry is trusted only when the catalogs show the object is owned by the
+  expected extension (`pg_depend` deptype `e` to `pg_extension`: `postgis`, or `pg_stat_statements`), in the expected schema, of the
+  expected relkind, and the staging role has no INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER (table or column level) on it. A
+  same-named ordinary table, the wrong extension, missing metadata or a failed query FAILS the sweep, naming the object.
+* SECURITY DEFINER functions are never allow-listed automatically. An executable one FAILS when its definition mentions `ibvs` OR its
+  owner can reach `ibvs` (any superuser-owned or `postgres`-owned definer qualifies); one whose owner cannot reach `ibvs` is a warning.
+  Each blocked function is printed with its exact identity (`schema.name(argtypes)`, oid), owner, whether the owner can reach `ibvs`,
+  the owner's superuser/bypassrls flags, EXECUTE grantees (PUBLIC / the staging role flagged), whether `search_path` is pinned,
+  language, source length and the first comment line (never the source). The only exception is an explicit
+  `-AllowReadableRelations 'schema.fn(argtypes)'` using the full identity (quote it: the argument list contains a comma; `fn()` for
+  none). The database resolves it to one function; a bare `schema.fn` never allow-lists a function (and the failure names the overload
+  count), an entry that matches no function fails, and a malformed entry stops the run before anything is changed.
+  Review checklist before approving a definer:
+  1. Owner: expected role? Superuser/BYPASSRLS owners or owners that can reach `ibvs` make it a path to production data.
+  2. Purpose: you know what it does (read the definition as the administrator).
+  3. `search_path` pinned on the function (an unpinned definer can be hijacked through objects the role can shadow).
+  4. Grantees: who may EXECUTE it; prefer `REVOKE EXECUTE ... FROM PUBLIC` over allow-listing.
+  Supabase-managed helpers (event-trigger and RLS helpers) may appear in this list on a real project. Review each one individually;
+  none is allow-listed by default, and no Supabase function name is trusted by this kit.
+  On a first real run, if the sweep names something normal, review it, then add it and re-run.
 * Rewrite and guard are case-insensitive; forms that cannot be rewritten safely (`public.ibvs.t`, `"IBVS"`) stop the run. Migrations
   run as the administrative role (a dedicated migration role without rights on `ibvs` was not adopted: it would need object-owner
   privileges for the grants and extension steps); the compensating controls are the text guard, the `SET LOCAL search_path` and the

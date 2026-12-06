@@ -354,15 +354,115 @@ export async function inspectProductionAccess(conn: Conn, subject: string, c: Ch
 
 // Sweeps the whole database for ways the role could reach ibvs data indirectly: relations outside ibvs_staging it can
 // read or write, views (directly or through other views) built on ibvs relations, and SECURITY DEFINER functions it
-// can execute. Extension-owned objects and system schemas are excluded.
-// Readable objects that are normal on Supabase with PostGIS; extension-owned objects are excluded anyway, this list is the
-// belt-and-braces default. The owner can add names (schema.name) with -AllowReadableRelations.
-export const DEFAULT_SWEEP_ALLOW = ["public.spatial_ref_sys", "public.geometry_columns", "public.geography_columns", "extensions.spatial_ref_sys", "extensions.geometry_columns", "extensions.geography_columns", "extensions.pg_stat_statements", "extensions.pg_stat_statements_info"];
+// can execute. Other extension-owned objects and system schemas are excluded.
+//
+// Default allow-list (PostGIS / pg_stat_statements objects that are normal on Supabase). An entry is NOT trusted by name: it is
+// trusted only after the catalogs confirm the object is owned by the expected extension (pg_depend deptype 'e' -> pg_extension),
+// lives in the expected schema, has the expected relkind, and the role's effective privileges on it are read-only. Anything else
+// (a same-named ordinary table, the wrong extension, missing metadata, a query error) FAILS CLOSED.
+export const DEFAULT_ALLOW_SPEC: Record<string, { ext: string; kinds: string[] }> = {
+  "public.spatial_ref_sys": { ext: "postgis", kinds: ["r"] },
+  "public.geometry_columns": { ext: "postgis", kinds: ["v"] },
+  "public.geography_columns": { ext: "postgis", kinds: ["v"] },
+  "extensions.spatial_ref_sys": { ext: "postgis", kinds: ["r"] },
+  "extensions.geometry_columns": { ext: "postgis", kinds: ["v"] },
+  "extensions.geography_columns": { ext: "postgis", kinds: ["v"] },
+  "extensions.pg_stat_statements": { ext: "pg_stat_statements", kinds: ["v"] },
+  "extensions.pg_stat_statements_info": { ext: "pg_stat_statements", kinds: ["v"] },
+};
+export const DEFAULT_SWEEP_ALLOW = Object.keys(DEFAULT_ALLOW_SPEC);
+
+export type DefaultAllowFacts = { schema: string; rel: string; kind: string; exts: string[] | null | undefined; writable: boolean | null | undefined };
+// Pure decision (catalog facts in, verdict out). Exact, case-sensitive names: a quoted "Spatial_Ref_Sys" is a different object.
+export function verifyDefaultAllow(f: DefaultAllowFacts): { ok: true; detail: string } | { ok: false; reason: string } {
+  const spec = DEFAULT_ALLOW_SPEC[`${f.schema}.${f.rel}`];
+  if (!spec) return { ok: false, reason: "not a default allow-list entry" };
+  if (!f.exts || f.exts.length === 0) return { ok: false, reason: `not owned by any extension (expected ${spec.ext}); a same-named ordinary object is not trusted` };
+  if (f.exts.length !== 1 || f.exts[0] !== spec.ext) return { ok: false, reason: `owned by extension ${f.exts.join("+")}, expected ${spec.ext}` };
+  if (!spec.kinds.includes(f.kind)) return { ok: false, reason: `relkind '${f.kind}', expected '${spec.kinds.join("' or '")}'` };
+  if (f.writable !== false) return { ok: false, reason: f.writable === true ? "the role holds INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER on it (must be read-only)" : "privileges could not be determined" };
+  return { ok: true, detail: `${f.schema}.${f.rel} (verified: extension ${spec.ext}, relkind ${f.kind}, read-only)` };
+}
+
+// -AllowReadableRelations entries: `schema.name` for relations (name based, owner supplied, reported verbatim) or
+// `schema.fn(argtypes)` for functions (full identity, resolved by the database; a bare name never allow-lists a function).
+export type AllowEntry = { raw: string; kind: "relation" | "function"; key: string };
+const IDENT = "[A-Za-z_][A-Za-z0-9_$]*";
+const RELATION_ENTRY = new RegExp(`^(${IDENT})\\.(${IDENT})$`);
+const FUNCTION_ENTRY = new RegExp(`^(${IDENT})\\.(${IDENT})\\(([A-Za-z0-9_ .,\\[\\]]*)\\)$`);
+// Splits on commas that are outside parentheses (so `public.f(int,text)` stays one entry).
+export function splitAllowList(input: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of input) {
+    if (ch === "(") depth++;
+    if (ch === ")") depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) {
+      out.push(cur);
+      cur = "";
+    } else cur += ch;
+  }
+  out.push(cur);
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+export function parseAllowEntry(raw: string): AllowEntry {
+  const text = raw.trim();
+  if (RELATION_ENTRY.test(text)) return { raw: text, kind: "relation", key: text.toLowerCase() };
+  const m = FUNCTION_ENTRY.exec(text);
+  if (m) {
+    const parts = m[3].trim() === "" ? [] : m[3].split(",").map((a) => a.trim().replace(/\s+/g, " "));
+    if (parts.some((a) => a === "")) throw new Error(`Invalid allow entry '${text}': empty argument type.`);
+    return { raw: text, kind: "function", key: `${m[1]}.${m[2]}(${parts.join(", ")})`.toLowerCase() };
+  }
+  throw new Error(`Invalid allow entry '${text}': use schema.name for a relation, or schema.fn(argtypes) for a function (full identity, e.g. public.fn(integer,text); fn() for no arguments).`);
+}
+export const parseAllowEntries = (entries: string[]): AllowEntry[] => entries.flatMap(splitAllowList).map(parseAllowEntry);
+
+export const DEFINER_REVIEW_CHECKLIST = [
+  "Review each SECURITY DEFINER function above before approving it (nothing is allow-listed automatically):",
+  "  1. Owner: is it a role you expect? A superuser / BYPASSRLS owner, or one that can reach ibvs, makes the function a path to production data.",
+  "  2. Purpose: do you know what it is for (read its definition as the administrator; this report prints only a length and the first comment line)?",
+  "  3. search_path: is it pinned (SET search_path on the function)? An unpinned definer can be hijacked through objects the staging role can create or shadow.",
+  "  4. Grantees: who may EXECUTE it (PUBLIC or the staging role are the exposure)? Prefer REVOKE EXECUTE ... FROM PUBLIC over allow-listing.",
+  "  Supabase-managed helpers (event-trigger / RLS helpers) can appear here; review each one individually. None is allow-listed by default.",
+  "  To approve one: -AllowReadableRelations 'schema.fn(argtypes)' (full identity as printed above; a bare name is rejected).",
+].join("\n");
+
+type DefinerRow = {
+  oid: string | number;
+  schema: string;
+  name: string;
+  identity_args: string;
+  arg_types: string;
+  owner: string;
+  rolsuper: boolean;
+  rolbypassrls: boolean;
+  owner_reaches: boolean;
+  mentions: boolean;
+  lang: string;
+  src_len: number;
+  sp: string | null;
+  comment1: string;
+  grantees: string[] | null;
+};
+const definerId = (d: DefinerRow) => `${d.schema}.${d.name}(${d.arg_types})`;
+export function describeDefiner(d: DefinerRow, subject: string): string {
+  const grantees = d.grantees ?? [];
+  const exposure = grantees.includes("PUBLIC") ? " [PUBLIC]" : grantees.includes(subject) ? ` [${subject}]` : "";
+  const comment = d.comment1 ? JSON.stringify(d.comment1.slice(0, 80)) : "(none)";
+  return `${definerId(d)} oid=${d.oid} owner=${d.owner} (superuser=${d.rolsuper}, bypassrls=${d.rolbypassrls}, owner_reaches_ibvs=${d.owner_reaches}) language=${d.lang} EXECUTE_grantees=${grantees.join(",") || "(none)"}${exposure} search_path=${d.sp ? "pinned (" + d.sp.slice(12) + ")" : "NOT PINNED"} source_chars=${d.src_len} refers_to_ibvs=${d.mentions} comment=${comment}`;
+}
+
 export async function inspectDatabaseSweep(conn: Conn, subject: string, c: Checks, group: string, extraAllow: string[] = []) {
-  const allow = new Set([...DEFAULT_SWEEP_ALLOW, ...extraAllow].map((x) => x.toLowerCase()));
-  const outside = `c.relnamespace<>(SELECT oid FROM pg_namespace WHERE nspname='${STAGING_SCHEMA}') AND c.relnamespace<>${NS}
-    AND c.relnamespace NOT IN (SELECT oid FROM pg_namespace WHERE nspname IN ('pg_catalog','information_schema') OR nspname LIKE 'pg\\_toast%' OR nspname LIKE 'pg\\_temp%')
+  const entries = parseAllowEntries(extraAllow);
+  const relAllow = new Set(entries.filter((e) => e.kind === "relation").map((e) => e.key));
+  const fnEntries = entries.filter((e) => e.kind === "function");
+  const outsideNoExt = `c.relnamespace<>(SELECT oid FROM pg_namespace WHERE nspname='${STAGING_SCHEMA}') AND c.relnamespace<>${NS}
+    AND c.relnamespace NOT IN (SELECT oid FROM pg_namespace WHERE nspname IN ('pg_catalog','information_schema') OR nspname LIKE 'pg\\_toast%' OR nspname LIKE 'pg\\_temp%')`;
+  const outside = `${outsideNoExt}
     AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid='pg_class'::regclass AND e.objid=c.oid AND e.deptype='e')`;
+  if (entries.length) c.add(group, "owner-supplied -AllowReadableRelations entries (verbatim; name based for relations, full identity for functions)", "info", entries.map((e) => e.raw).join(", "));
   const exposing = await agg(
     conn,
     `WITH RECURSIVE deps(oid) AS (
@@ -377,17 +477,44 @@ export async function inspectDatabaseSweep(conn: Conn, subject: string, c: Check
     [subject],
   );
   c.zero(group, "no view outside ibvs/ibvs_staging that exposes ibvs data (direct or through other views) is readable", exposing.n, exposing.names);
-  const relationRows = (
-    await conn.query(
-      `SELECT n.nspname||'.'||c.relname AS name, c.relkind AS kind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-        WHERE ${outside} AND c.relkind IN ('r','p','v','m','f') AND has_table_privilege($1::name, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') ORDER BY 1`,
-      [subject],
-    )
-  ).rows;
-  const unlisted = relationRows.filter((r) => !allow.has(String(r.name).toLowerCase()));
-  const listed = relationRows.filter((r) => allow.has(String(r.name).toLowerCase()));
-  c.zero(group, "no table, view, materialized view or foreign table outside ibvs_staging is readable or writable (unless allow-listed with -AllowReadableRelations)", unlisted.length, unlisted.slice(0, 8).map((r) => `${r.name} [${r.kind}]`));
-  c.add(group, "allow-listed readable relations", "info", listed.length ? listed.map((r) => r.name).join(", ") : "none");
+  // Relations: extension-owned ones are normally excluded, but a DEFAULT allow-list name is looked at whatever owns it.
+  const relName = "no table, view, materialized view or foreign table outside ibvs_staging is readable or writable (unless allow-listed with -AllowReadableRelations)";
+  let relationRows: Record<string, unknown>[];
+  try {
+    relationRows = (
+      await conn.query(
+        `SELECT n.nspname AS schema, c.relname AS rel, c.relkind AS kind, n.nspname||'.'||c.relname AS name,
+                (SELECT array_agg(e.extname::text ORDER BY e.extname) FROM pg_depend d JOIN pg_extension e ON d.refclassid='pg_extension'::regclass AND e.oid=d.refobjid
+                  WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e') AS exts,
+                has_table_privilege($1::name, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AS legacy_hit,
+                (has_any_column_privilege($1::name, c.oid, 'INSERT,UPDATE,REFERENCES') OR has_table_privilege($1::name, c.oid, 'DELETE,TRUNCATE,TRIGGER')) AS writable
+           FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE ${outsideNoExt} AND c.relkind IN ('r','p','v','m','f')
+            AND (has_table_privilege($1::name, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') OR has_any_column_privilege($1::name, c.oid, 'INSERT,UPDATE,REFERENCES') OR has_table_privilege($1::name, c.oid, 'DELETE,TRUNCATE,TRIGGER'))
+          ORDER BY 1, 2`,
+        [subject],
+      )
+    ).rows;
+  } catch (error) {
+    c.add(group, relName, "fail", `relations could not be evaluated, default allow-list not trusted (fail closed): ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+    return;
+  }
+  const unlisted: string[] = [];
+  const listed: string[] = [];
+  for (const r of relationRows) {
+    const name = String(r.name);
+    const isDefault = Object.prototype.hasOwnProperty.call(DEFAULT_ALLOW_SPEC, name);
+    const exts = (r.exts as string[] | null) ?? null;
+    if (relAllow.has(name.toLowerCase())) listed.push(name);
+    else if (isDefault) {
+      const v = verifyDefaultAllow({ schema: String(r.schema), rel: String(r.rel), kind: String(r.kind), exts, writable: r.writable as boolean | null });
+      if (v.ok) listed.push(v.detail);
+      else unlisted.push(`${name} [${r.kind}] (default allow-list entry NOT trusted: ${v.reason})`);
+    } else if (exts && exts.length) continue; // other extension-owned objects are out of scope, as before
+    else if (r.legacy_hit) unlisted.push(`${name} [${r.kind}]`);
+  }
+  c.zero(group, relName, unlisted.length, unlisted);
+  c.add(group, "allow-listed readable relations", "info", listed.length ? listed.join(", ") : "none");
   const seqs = await agg(
     conn,
     `SELECT count(*)::int n, (array_agg(n.nspname||'.'||c.relname ORDER BY c.relname))[1:8] names FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -395,23 +522,50 @@ export async function inspectDatabaseSweep(conn: Conn, subject: string, c: Check
     [subject],
   );
   c.add(group, "sequences outside ibvs_staging the role can use", "info", seqs.n ? `${seqs.n}: ${seqs.names.join(", ")}` : "none");
+
+  // SECURITY DEFINER functions: never allow-listed automatically; only by an explicit full-identity entry.
+  const approved = new Set<string>();
+  const entryProblems: string[] = [];
+  for (const e of fnEntries) {
+    try {
+      const rows = (await conn.query("SELECT to_regprocedure($1)::oid::text AS oid", [e.raw])).rows;
+      if (rows[0]?.oid) approved.add(String(rows[0].oid));
+      else entryProblems.push(`${e.raw} (matches no function)`);
+    } catch {
+      entryProblems.push(`${e.raw} (could not be resolved)`);
+    }
+  }
+  c.zero(group, "every function entry of -AllowReadableRelations resolves to an existing function", entryProblems.length, entryProblems);
   const definers = (
     await conn.query(
-      `SELECT n.nspname||'.'||p.proname AS fn, pg_get_userbyid(p.proowner) AS owner,
+      `SELECT p.oid::text AS oid, n.nspname AS schema, p.proname AS name, pg_get_function_identity_arguments(p.oid) AS identity_args, oidvectortypes(p.proargtypes) AS arg_types,
+              pg_get_userbyid(p.proowner) AS owner, r.rolsuper, r.rolbypassrls,
               (CASE WHEN p.prokind IN ('f','p') THEN pg_get_functiondef(p.oid) ELSE '' END ~* 'ibvs') AS mentions,
-              has_schema_privilege(p.proowner, '${PRODUCTION_SCHEMA}', 'USAGE') AS owner_reaches
-         FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+              has_schema_privilege(p.proowner, '${PRODUCTION_SCHEMA}', 'USAGE') AS owner_reaches,
+              l.lanname AS lang, length(p.prosrc)::int AS src_len,
+              (SELECT x FROM unnest(p.proconfig) x WHERE x LIKE 'search_path=%' LIMIT 1) AS sp,
+              split_part(COALESCE(obj_description(p.oid,'pg_proc'),''), E'\\n', 1) AS comment1,
+              (SELECT array_agg(DISTINCT CASE WHEN a.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END) FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a WHERE a.privilege_type='EXECUTE') AS grantees
+         FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_roles r ON r.oid=p.proowner JOIN pg_language l ON l.oid=p.prolang
         WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema','${STAGING_SCHEMA}','${PRODUCTION_SCHEMA}') AND n.nspname NOT LIKE 'pg\\_%'
           AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid='pg_proc'::regclass AND e.objid=p.oid AND e.deptype='e')
-          AND has_function_privilege($1::name, p.oid, 'EXECUTE') ORDER BY 1`,
+          AND has_function_privilege($1::name, p.oid, 'EXECUTE') ORDER BY 2, 3, 4`,
       [subject],
     )
-  ).rows;
-  const reviewed = definers.filter((d) => !allow.has(String(d.fn).toLowerCase()));
+  ).rows as DefinerRow[];
+  const reviewed = definers.filter((d) => !approved.has(String(d.oid)));
   const bad = reviewed.filter((d) => d.mentions || d.owner_reaches);
-  c.zero(group, "no executable SECURITY DEFINER function that refers to ibvs or whose owner can reach ibvs (unless allow-listed)", bad.length, bad.map((d) => `${d.fn} (owner ${d.owner}${d.mentions ? ", refers to ibvs" : ", owner can reach ibvs"})`));
+  const name = "no executable SECURITY DEFINER function that refers to ibvs or whose owner can reach ibvs (unless allow-listed by full identity)";
+  if (bad.length === 0) c.add(group, name, "pass", "none");
+  else {
+    const bareHits = bad.filter((d) => relAllow.has(`${d.schema}.${d.name}`.toLowerCase()));
+    const lines = bad.map((d) => `\n    - ${describeDefiner(d, subject)}`);
+    const overloads = (d: DefinerRow) => definers.filter((x) => x.schema === d.schema && x.name === d.name).length;
+    const bare = bareHits.length ? `\n  A bare name does not allow-list a function (${[...new Set(bareHits.map((d) => `${d.schema}.${d.name}: ${overloads(d)} overload(s)`))].join("; ")}); give schema.fn(argtypes).` : "";
+    c.add(group, name, "fail", `${bad.length} found:${lines.join("")}${bare}\n${DEFINER_REVIEW_CHECKLIST.replace(/^/gm, "  ")}`);
+  }
   const others = reviewed.filter((d) => !d.mentions && !d.owner_reaches);
-  c.add(group, "other executable SECURITY DEFINER functions (review)", others.length ? "warn" : "pass", others.length ? others.slice(0, 8).map((d) => `${d.fn} owner ${d.owner}`).join("; ") : "none");
+  c.add(group, "other executable SECURITY DEFINER functions (review)", others.length ? "warn" : "pass", others.length ? others.slice(0, 8).map((d) => `${definerId(d)} oid=${d.oid} owner=${d.owner} search_path=${d.sp ? "pinned" : "NOT PINNED"}`).join("; ") : "none");
 }
 
 const tokens = (searchPath: string) => searchPath.split(",").map((t) => t.trim().replace(/^"|"$/g, ""));

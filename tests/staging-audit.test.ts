@@ -129,9 +129,10 @@ describe("item 12: the whole-database sweep", () => {
     await pg.exec("CREATE FUNCTION public.harmless() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$");
     const reaching = await clean();
     expect(reaching.results.find((r) => r.name.startsWith("no executable SECURITY DEFINER function"))?.status).toBe("fail");
-    expect(reaching.results.find((r) => r.name.startsWith("no executable SECURITY DEFINER function"))?.detail).toContain("owner can reach ibvs");
-    // ... and it is allow-listed only by name through the explicit switch.
-    expect((await clean(["public.harmless"])).results.filter((r) => r.status === "fail")).toEqual([]);
+    expect(reaching.results.find((r) => r.name.startsWith("no executable SECURITY DEFINER function"))?.detail).toContain("owner_reaches_ibvs=true");
+    // ... and it is allow-listed only by full identity through the explicit switch (a bare name never is).
+    expect((await clean(["public.harmless"])).results.find((r) => r.name.startsWith("no executable SECURITY DEFINER function"))?.status).toBe("fail");
+    expect((await clean(["public.harmless()"])).results.filter((r) => r.status === "fail")).toEqual([]);
     await pg.exec("DROP FUNCTION public.harmless()");
     // A definer owned by a role that cannot reach ibvs and never mentions it is only a warning.
     await pg.exec("CREATE ROLE plain_owner NOLOGIN; GRANT CREATE ON SCHEMA public TO plain_owner; SET ROLE plain_owner");
@@ -152,9 +153,13 @@ describe("item 12: the whole-database sweep", () => {
     expect(allowed.results.find((r) => r.name === "allow-listed readable relations")?.detail).toContain("public.unrelated");
     expect((await adminSideChecks(c, { allowRelations: ["public.unrelated"] })).results.filter((r) => r.status === "fail")).toEqual([]);
     expect((await adminSideChecks(c)).results.find((r) => r.name.startsWith("no table, view, materialized view or foreign table"))?.status).toBe("fail");
-    // The default allow-list covers PostGIS-style names without any switch.
+    // A same-named ORDINARY table is not trusted by the default allow-list (it must be owned by the postgis extension).
     await pg.exec("DROP TABLE public.unrelated; CREATE TABLE public.spatial_ref_sys(srid int); GRANT SELECT ON public.spatial_ref_sys TO PUBLIC");
-    expect((await clean()).results.filter((r) => r.status === "fail")).toEqual([]);
+    const fake = (await clean()).results.find((r) => r.name.startsWith("no table, view, materialized view or foreign table"))!;
+    expect(fake.status).toBe("fail");
+    expect(fake.detail).toContain("public.spatial_ref_sys");
+    // The owner can still approve it by name, explicitly.
+    expect((await clean(["public.spatial_ref_sys"])).results.filter((r) => r.status === "fail")).toEqual([]);
     await pg.close();
   }, 120000);
 });
