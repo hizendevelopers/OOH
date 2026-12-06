@@ -86,7 +86,7 @@ export const fieldStrings = {
     brandNeeded: "Enter the advertised brand, or mark the face blank or unreadable, before sending.",
     brandLocked: "Brand recorded for this visit",
     angle: "Angle photograph",
-    angleGuide: "Optional. Photograph the billboard from another side or further away, so the whole face and its supports show.",
+    angleGuide: "Required: at least one. Photograph the billboard from another side or further away, so the whole face and its supports show.",
     addAngle: "Add an angle photo",
     needAngle: "Add at least one angle photograph before sending.",
     needs_angle_photo: "This visit was saved before angle photos were required. Your photos are kept. Add one angle photo to send it.",
@@ -142,7 +142,7 @@ export const fieldStrings = {
     connection_interrupted:
       "Sending was interrupted. It carries on by itself — keep this page open.",
     safe: "Do not take photos while driving.",
-    missing: "Take the front and wide photos before submitting.",
+    missing: "Take the front, wide and at least one angle photo before submitting.",
     downloadError:
       "Assignments could not be downloaded. Existing local copies remain available.",
     ready: "Ready for capture",
@@ -239,7 +239,7 @@ export const fieldStrings = {
     brandNeeded: "أدخل العلامة التجارية المعلنة، أو حدّد أن الوجه فارغ أو غير مقروء، قبل الإرسال.",
     brandLocked: "تم تسجيل العلامة لهذه الزيارة",
     angle: "صورة بزاوية أخرى",
-    angleGuide: "اختياري. صوّر اللوحة من جهة أخرى أو من مسافة أبعد، بحيث يظهر الوجه كاملاً ودعاماته.",
+    angleGuide: "مطلوب: صورة واحدة على الأقل. صوّر اللوحة من جهة أخرى أو من مسافة أبعد، بحيث يظهر الوجه كاملاً ودعاماته.",
     addAngle: "إضافة صورة بزاوية أخرى",
     needAngle: "أضف صورة واحدة على الأقل بزاوية أخرى قبل الإرسال.",
     needs_angle_photo: "تم حفظ هذه الزيارة قبل اشتراط صور الزوايا. صورك محفوظة. أضف صورة زاوية واحدة لإرسالها.",
@@ -294,7 +294,7 @@ export const fieldStrings = {
     connection_interrupted:
       "توقّف الإرسال مؤقتاً. سيُستأنف تلقائياً — أبقِ هذه الصفحة مفتوحة.",
     safe: "لا تلتقط الصور أثناء القيادة.",
-    missing: "التقط الصورة الأمامية والواسعة قبل الإرسال.",
+    missing: "التقط الصورة الأمامية والواسعة وصورة زاوية واحدة على الأقل قبل الإرسال.",
     downloadError: "تعذّر تنزيل المهام. النسخ المحلية السابقة ما زالت متاحة.",
     ready: "جاهز للالتقاط",
     removeNone: "لم تُحفظ صور بعد.",
