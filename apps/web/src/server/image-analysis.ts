@@ -1,6 +1,6 @@
 import sharp from "sharp";
 import { createHash } from "node:crypto";
-import { MIN_PHOTO_SHORT_EDGE } from "../../../../packages/domain/src/inspection";
+import { MAX_PHOTO_PIXELS, MIN_PHOTO_SHORT_EDGE } from "../../../../packages/domain/src/inspection";
 export const IMAGE_ALGORITHM = "jpeg-dct64-v1";
 export const sha256 = (bytes: Buffer | string) =>
   createHash("sha256").update(bytes).digest("hex");
@@ -8,7 +8,7 @@ export const sha256 = (bytes: Buffer | string) =>
 export async function imageAnalysis(bytes: Buffer) {
   if (bytes.length > 6 * 1024 * 1024 || bytes[0] !== 255 || bytes[1] !== 216)
     throw new Error("Invalid JPEG");
-  const image = sharp(bytes, { limitInputPixels: 24000000, failOn: "warning" });
+  const image = sharp(bytes, { limitInputPixels: MAX_PHOTO_PIXELS, failOn: "warning" });
   const metadata = await image.metadata();
   if (
     metadata.format !== "jpeg" ||

@@ -18,7 +18,8 @@ import { imageAnalysis } from "../apps/web/src/server/image-analysis";
 import { decideGalleryPhoto, MANDATORY_EXIF, VERIFIER_VERSION } from "../apps/web/src/server/gallery-verification";
 import { verificationReason } from "../apps/web/src/field/verification-messages";
 import { advisoryGalleryCheck, jpegSize } from "../apps/web/src/field/gallery-file";
-import { CHUNK_SIZE, MIN_PHOTO_SHORT_EDGE, type InspectionInput, type PhotoKind } from "../packages/domain/src/inspection";
+import { fieldStrings } from "../apps/web/src/field/strings";
+import { CHUNK_SIZE, MAX_PHOTO_PIXELS, MIN_PHOTO_SHORT_EDGE, type InspectionInput, type PhotoKind } from "../packages/domain/src/inspection";
 import type { Actor } from "../packages/domain/src";
 import { baghdadExifText, jpegWithExif } from "./helpers/exif-jpeg";
 
@@ -88,6 +89,7 @@ beforeAll(async () => {
       "RES-002,RSTR-002,Baghdad,33.05,44",
       "RES-003,RSTR-003,Baghdad,33.1,44",
       "RES-004,RSTR-004,Baghdad,33.15,44",
+      "RES-005,RSTR-005,Baghdad,33.2,44",
     ].join("\n"),
     "resolution.csv",
   );
@@ -293,5 +295,76 @@ describe("worker-facing message and advisory check", () => {
     expect(await advisoryGalleryCheck(new Blob([new Uint8Array(small)], { type: "image/jpeg" }))).toEqual(["too_small"]);
     expect(await advisoryGalleryCheck(new Blob([new Uint8Array(ok)], { type: "image/jpeg" }))).toEqual([]);
     expect(jpegSize(new Uint8Array([1, 2, 3]))).toBeNull();
+  });
+});
+
+// Audit follow-up (F1, F2): a JPEG the review-time analysis cannot decode, or one over its 24 MP cap, is refused at
+// upload with a reason that says why, instead of being accepted and failing review as an integrity failure.
+describe("decodability and the pixel cap", () => {
+  const SITE = { lat: 33.2, lon: 44 };
+  it("rejects a truncated JPEG with valid EXIF/GPS as unsupported_or_corrupt, accepts 6000x4000 and rejects 6001x4000 as too high", async () => {
+    expect(MAX_PHOTO_PIXELS).toBe(24_000_000);
+    const whole = await original(800, 600, undefined, SITE);
+    const truncated = whole.subarray(0, Math.floor(whole.length * 0.6));
+    // The header (size, EXIF) still reads, which is why a metadata-only check let it through before.
+    expect(await sharp(truncated).metadata()).toMatchObject({ format: "jpeg", width: 800, height: 600 });
+    await expect(imageAnalysis(truncated)).rejects.toThrow();
+    const atCap = await original(6000, 4000, undefined, SITE);
+    const overCap = await original(6001, 4000, undefined, SITE);
+    const valid = await original(800, 600, undefined, SITE);
+    const session = await beginInspection(
+      worker,
+      visit(4, [meta("front", atCap), meta("wide", valid), meta("angle_1", truncated), meta("angle_2", overCap)]),
+    );
+    const corrupt = await send(session.inspectionId, "angle_1", truncated);
+    expect(corrupt.verification?.status).toBe("rejected");
+    expect(codes(corrupt)).toEqual(["unsupported_or_corrupt"]);
+    expect((await send(session.inspectionId, "wide", valid)).verification).toEqual({ status: "approved", reasons: [] });
+    expect((await send(session.inspectionId, "front", atCap)).verification).toEqual({ status: "approved", reasons: [] });
+    const tooHigh = await send(session.inspectionId, "angle_2", overCap);
+    expect(tooHigh.verification?.status).toBe("rejected");
+    expect(codes(tooHigh)).toEqual(["resolution_too_high:6001x4000"]);
+    // What upload accepts, the analysis accepts; what it refuses, the analysis would refuse.
+    expect(await imageAnalysis(atCap)).toMatchObject({ width: 6000, height: 4000 });
+    expect(await imageAnalysis(valid)).toMatchObject({ width: 800, height: 600 });
+    await expect(imageAnalysis(overCap)).rejects.toThrow();
+    // Both rejected originals are still stored unchanged.
+    const db = await getDb();
+    const rows = await db.query<{ kind: string; object_key: string }>(
+      "SELECT kind, object_key FROM media_evidence WHERE inspection_id=$1 AND kind IN ('angle_1','angle_2') AND superseded_at IS NULL ORDER BY kind",
+      [session.inspectionId],
+    );
+    expect((await readPrivate(rows[0].object_key)).equals(truncated)).toBe(true);
+    expect((await readPrivate(rows[1].object_key)).equals(overCap)).toBe(true);
+    await expect(submitInspection(worker, session.inspectionId)).rejects.toMatchObject({ status: 422 });
+  });
+
+  it("applies the pixel cap to JPEG only (HEIC/HEIF is not analysed at review)", () => {
+    const base = {
+      exif: { DateTimeOriginal: "2026:11:11 10:30:00", OffsetTimeOriginal: "+03:00", GPSLatitude: [33, 0, 0], GPSLatitudeRef: "N", GPSLongitude: [44, 0, 0], GPSLongitudeRef: "E" },
+      uploadedAtMs: Date.parse("2026-11-11T08:00:00Z"),
+      nowMs: Date.parse("2026-11-11T08:00:00Z"),
+      visitWindow: { startDate: "2026-11-10", endDate: "2026-11-12" },
+      site: { latitude: 33, longitude: 44 },
+      ownership: { workerMatches: true, assignmentMatches: true },
+      duplicate: "none" as const,
+    };
+    expect(decideGalleryPhoto({ ...base, format: "jpeg", dimensions: { width: 6000, height: 4000 } }).status).toBe("approved");
+    expect(decideGalleryPhoto({ ...base, format: "jpeg", dimensions: { width: 4000, height: 6001 } }).reasons.map((r) => r.code)).toEqual(["resolution_too_high:4000x6001"]);
+    expect(decideGalleryPhoto({ ...base, format: "heic", dimensions: { width: 8064, height: 6048 } }).status).toBe("approved");
+  });
+
+  it("explains a too-large photo in English and Arabic, and the advisory text uses the shared minimum", () => {
+    expect(verificationReason("resolution_too_high:6001x4000", false)).toBe(
+      "This photo is too large (6001×4000). Photos can be at most 24 megapixels. Choose a smaller photo or take a new photo with the camera.",
+    );
+    const ar = verificationReason("resolution_too_high:6001x4000", true);
+    expect(ar).toContain("هذه الصورة كبيرة جداً");
+    expect(ar).toContain("⁦6001×4000⁩");
+    expect(ar).toContain("24");
+    expect(ar).not.toMatch(/[A-Za-z]/);
+    expect(verificationReason("resolution_too_high:<b>", false)).toMatch(/^This photo is too large\. /);
+    expect(fieldStrings.en.galleryWarnTooSmall).toContain(`${MIN_PHOTO_SHORT_EDGE} pixels`);
+    expect(fieldStrings.ar.galleryWarnTooSmall).toContain(`${MIN_PHOTO_SHORT_EDGE} بكسل`);
   });
 });

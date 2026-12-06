@@ -1,3 +1,5 @@
+import { MIN_PHOTO_SHORT_EDGE } from "../../../../packages/domain/src/inspection";
+
 export const fieldStrings = {
   en: {
     title: "Field workspace",
@@ -134,7 +136,7 @@ export const fieldStrings = {
     galleryWarnNoDate: "This photo has no capture date. Choose the original photo from your gallery.",
     galleryWarnUnreadable: "This photo's metadata cannot be read. Choose the original photo from your gallery.",
     galleryWarnTooSmall:
-      "This photo is smaller than 320 pixels on its shorter side and will be rejected. Choose the original photo, not a screenshot or a resized copy.",
+      `This photo is smaller than ${MIN_PHOTO_SHORT_EDGE} pixels on its shorter side and will be rejected. Choose the original photo, not a screenshot or a resized copy.`,
     galleryWarnOk: "Original photo selected. Location and date are checked by the server after upload.",
     connection_interrupted:
       "Sending was interrupted. It carries on by itself — keep this page open.",
@@ -285,7 +287,7 @@ export const fieldStrings = {
     galleryWarnNoDate: "هذه الصورة لا تحتوي على تاريخ التقاط. اختر الصورة الأصلية من معرض هاتفك.",
     galleryWarnUnreadable: "لا يمكن قراءة بيانات هذه الصورة. اختر الصورة الأصلية من معرض هاتفك.",
     galleryWarnTooSmall:
-      "الضلع الأقصر لهذه الصورة أقل من 320 بكسل وسيتم رفضها. اختر الصورة الأصلية، لا لقطة شاشة أو نسخة مصغّرة.",
+      `الضلع الأقصر لهذه الصورة أقل من ${MIN_PHOTO_SHORT_EDGE} بكسل وسيتم رفضها. اختر الصورة الأصلية، لا لقطة شاشة أو نسخة مصغّرة.`,
     galleryWarnOk: "تم اختيار الصورة الأصلية. يتحقق الخادم من الموقع والتاريخ بعد الرفع.",
     connection_interrupted:
       "توقّف الإرسال مؤقتاً. سيُستأنف تلقائياً — أبقِ هذه الصفحة مفتوحة.",
