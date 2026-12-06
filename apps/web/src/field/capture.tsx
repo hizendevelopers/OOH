@@ -147,6 +147,33 @@ export default function Capture({
     setCamera(false);
     setReady(false);
   }, [step]);
+  // The device can refuse a start for a moment while another tab, app or an earlier stream still holds it
+  // (NotReadableError "Could not start video source", or AbortError). That clears within a second, so a worker
+  // should not have to tap again. Permission refusals and missing cameras are never retried.
+  async function openStream(version: number) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        });
+      } catch (e) {
+        const name = (e as { name?: string }).name;
+        if (
+          attempt >= 2 ||
+          (name !== "NotReadableError" && name !== "AbortError")
+        )
+          throw e;
+        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+        if (!mounted.current || document.hidden || version !== requestVersion.current)
+          throw e;
+      }
+    }
+  }
   async function start() {
     setError(null);
     setBusy(true);
@@ -161,14 +188,7 @@ export default function Capture({
     try {
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
         throw new Error("unsupported");
-      const next = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: "environment" },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      });
+      const next = await openStream(version);
       if (
         !mounted.current ||
         !allowed.current ||
@@ -184,6 +204,9 @@ export default function Capture({
       setCamera(true);
       await video.current!.play();
     } catch (e) {
+      // A newer request, Stop camera, a hidden page or an unmounted view already owns the camera state. Calling
+      // stop() here would cancel that newer request by bumping the request version.
+      if (!mounted.current || version !== requestVersion.current) return;
       stop();
       setError(
         (e as { name?: string }).name === "NotAllowedError"
