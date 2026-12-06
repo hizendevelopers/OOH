@@ -1,3 +1,4 @@
+import { ORIGIN } from "./base-url";
 import { test, expect, type Page } from "@playwright/test";
 const password = process.env.IBVS_DEMO_PASSWORD;
 test.skip(!password, "Isolated demo credentials are required");
@@ -88,7 +89,7 @@ test("offline camera evidence survives reload and interrupted upload; server rec
   expect(
     (
       await page.request.post("/api/inspections", {
-        headers: { Origin: "http://localhost:3000" },
+        headers: { Origin: ORIGIN },
         data: forged,
       })
     ).status(),
@@ -185,7 +186,7 @@ test("offline camera evidence survives reload and interrupted upload; server rec
   ).json();
   const repeated = await page.request.post(
     "/api/inspections/" + row.id + "/submit",
-    { headers: { Origin: "http://localhost:3000" }, data: {} },
+    { headers: { Origin: ORIGIN }, data: {} },
   );
   expect(await repeated.json()).toEqual(receipt.receipt);
   expect(receipt.receipt.flags).toEqual(
@@ -221,13 +222,13 @@ test("offline camera evidence survives reload and interrupted upload; server rec
     ).status(),
   ).toBe(403);
   const outsider = await browser.newContext({
-    baseURL: "http://localhost:3000",
+    baseURL: ORIGIN,
   });
   expect((await outsider.request.get("/api/inspections")).status()).toBe(401);
   expect(
     (
       await outsider.request.post("/api/auth/sign-in/email", {
-        headers: { Origin: "http://localhost:3000" },
+        headers: { Origin: ORIGIN },
         data: { email: "worker2@demo.ibvs.test", password },
       })
     ).status(),
@@ -239,7 +240,7 @@ test("offline camera evidence survives reload and interrupted upload; server rec
   expect(
     (
       await outsider.request.post("/api/inspections/" + row.id + "/submit", {
-        headers: { Origin: "http://localhost:3000" },
+        headers: { Origin: ORIGIN },
         data: {},
       })
     ).status(),
@@ -250,7 +251,7 @@ test("offline camera evidence survives reload and interrupted upload; server rec
         "/api/inspections/" + row.id + "/parts/front/0",
         {
           headers: {
-            Origin: "http://localhost:3000",
+            Origin: ORIGIN,
             "Content-Type": "application/octet-stream",
           },
           data: Buffer.from([0]),
@@ -427,7 +428,7 @@ test("same-browser logout locks offline access and separates workers without del
   expect(saved.actualHash).toBe(saved.sha256);
   await page.getByRole("button", { name: "Menu", exact: true }).click();
   await page.getByRole("menuitem", { name: "Sign out / lock device", exact: true }).click();
-  await expect(page).toHaveURL("http://localhost:3000/sign-in");
+  await expect(page).toHaveURL(`${ORIGIN}/sign-in`);
   expect(
     await page.evaluate(() => localStorage.getItem("ibvs-field-locked")),
   ).toBe("1");
@@ -511,7 +512,7 @@ test("same-browser logout locks offline access and separates workers without del
   expect(evidenceWrites).toBe(0);
   await page.getByRole("button", { name: "Menu", exact: true }).click();
   await page.getByRole("menuitem", { name: "Sign out / lock device", exact: true }).click();
-  await expect(page).toHaveURL("http://localhost:3000/sign-in");
+  await expect(page).toHaveURL(`${ORIGIN}/sign-in`);
   await signIn("worker@demo.ibvs.test");
   const card = page
     .locator("article.field-visit")

@@ -1,3 +1,4 @@
+import { ORIGIN, escapeRegExp } from "./base-url";
 import { test, expect, type Page } from "@playwright/test";
 import { loginAdmin } from "./admin-login";
 import sharp from "sharp";
@@ -30,7 +31,7 @@ async function login(page: Page, email: string) {
     break;
   }
   // Administrators land on the operations workspace, workers on the field workspace.
-  await expect(page).toHaveURL(/^http:\/\/localhost:3000\/(field)?$/);
+  await expect(page).toHaveURL(new RegExp(`^${escapeRegExp(ORIGIN)}/(field)?$`));
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
 }
 test("supervisors review adjacent faces, explicitly version references and request an offline resurvey", async ({
@@ -61,7 +62,7 @@ test("supervisors review adjacent faces, explicitly version references and reque
   );
   async function upload(assigned: Assignment) {
     const authorized = await admin.request.post("/api/locations/exceptions", {
-      headers: { Origin: "http://localhost:3000" },
+      headers: { Origin: ORIGIN },
       data: { assignmentId: assigned.assignment_id, assignmentVersion: assigned.version, reason: "Supervisor approved poor GPS accuracy for review evidence test" },
     });
     expect(authorized.status()).toBe(201);
@@ -81,7 +82,7 @@ test("supervisors review adjacent faces, explicitly version references and reque
     }));
     const post = async (path: string, data: unknown) =>
       page.request.post(path, {
-        headers: { Origin: "http://localhost:3000" },
+        headers: { Origin: ORIGIN },
         data,
       });
     const begun = await post("/api/inspections", {
@@ -102,7 +103,7 @@ test("supervisors review adjacent faces, explicitly version references and reque
           `/api/inspections/${id}/parts/${kind}/${offset / 262144}`,
           {
             headers: {
-              Origin: "http://localhost:3000",
+              Origin: ORIGIN,
               "Content-Type": "application/octet-stream",
             },
             data: bytes[n].subarray(offset, offset + 262144),
@@ -126,7 +127,7 @@ test("supervisors review adjacent faces, explicitly version references and reque
   expect(
     (
       await admin.request.post(`/api/reviews/${id}/analyze`, {
-        headers: { Origin: "http://localhost:3000" },
+        headers: { Origin: ORIGIN },
         data: {},
       })
     ).ok(),
