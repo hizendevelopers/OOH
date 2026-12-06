@@ -5,6 +5,7 @@ import { distanceM, locationFlag, normalizeBrandKey } from "@ibvs/domain";
 import {
   inspectionInput,
   CHUNK_SIZE,
+  MAX_PHOTO_PIXELS,
   MIN_PHOTO_SHORT_EDGE,
   allPhotoKinds,
   type InspectionInput,
@@ -390,7 +391,7 @@ export async function completePhoto(actor: Actor, id: string, kind: PhotoKind) {
       if (bytes[0] !== 255 || bytes[1] !== 216)
         throw new Error("JPEG required");
       const image = sharp(bytes, {
-        limitInputPixels: 24000000,
+        limitInputPixels: MAX_PHOTO_PIXELS,
         failOn: "warning",
       });
       dimensions = await image.metadata();
@@ -694,21 +695,24 @@ async function storedVerification(db: Database, mediaId: string) {
     : null;
 }
 
-// Displayed size of a gallery original, read from its bytes (never from the browser). JPEG is read with
-// the same sharp options as the review-time image analysis (image-analysis.ts); HEIC/HEIF size comes from
-// the container (sharp/libheif reads it without decoding HEVC pixels). EXIF/container orientation is
-// applied; a quarter turn swaps width and height but never changes the shorter side the rule measures.
-// null when the size cannot be read.
+// Displayed size of a gallery original, read from its bytes (never from the browser). The size is read
+// from the header without a pixel limit, so an oversized JPEG gets its own reason (resolution_too_high)
+// rather than looking corrupt. A JPEG within the limit is then fully decoded with the same sharp options as
+// the review-time image analysis (image-analysis.ts), so a truncated or corrupt JPEG is refused here (null,
+// hence unsupported_or_corrupt) instead of failing review later. HEIC/HEIF size comes from the container
+// (sharp/libheif reads it without decoding HEVC pixels); HEIC is not analysed at review, so it is not decoded.
+// EXIF/container orientation is applied; a quarter turn swaps width and height but never changes the
+// shorter side or the pixel count the rules measure. null when the size cannot be read or the JPEG not decoded.
 async function galleryDimensions(bytes: Buffer, format: ImageFormat) {
   try {
-    const metadata = await sharp(
-      bytes,
-      format === "jpeg" ? { limitInputPixels: 24000000, failOn: "warning" } : { failOn: "none" },
-    ).metadata();
+    const metadata = await sharp(bytes, { limitInputPixels: false, failOn: "none" }).metadata();
     if (format === "jpeg" && metadata.format !== "jpeg") return null;
     const width = metadata.autoOrient?.width ?? metadata.width;
     const height = metadata.autoOrient?.height ?? metadata.height;
-    return width && height ? { width, height } : null;
+    if (!width || !height) return null;
+    if (format === "jpeg" && width * height <= MAX_PHOTO_PIXELS)
+      await sharp(bytes, { limitInputPixels: MAX_PHOTO_PIXELS, failOn: "warning" }).stats();
+    return { width, height };
   } catch {
     return null;
   }

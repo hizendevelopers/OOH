@@ -2,7 +2,7 @@
 // The browser never supplies EXIF, coordinates or dates for approval: they are read here from the
 // original bytes, and site coordinates come from the database.
 import exifr from "exifr";
-import { MIN_PHOTO_SHORT_EDGE } from "../../../../packages/domain/src/inspection";
+import { MAX_PHOTO_PIXELS, MIN_PHOTO_SHORT_EDGE } from "../../../../packages/domain/src/inspection";
 
 // v2 adds the short-edge resolution rule (step 1b); the EXIF, date and distance rules are unchanged from v1.
 export const VERIFIER_VERSION = "gallery-exif-v2";
@@ -158,6 +158,12 @@ export function decideGalleryPhoto(input: DecisionInput): Decision {
   if (input.dimensions && Math.min(input.dimensions.width, input.dimensions.height) < MIN_PHOTO_SHORT_EDGE) {
     const { width, height } = input.dimensions;
     reject(`resolution_too_low:${width}x${height}`, `The photo is ${width}×${height} pixels; the shorter side must be at least ${MIN_PHOTO_SHORT_EDGE}.`);
+  }
+  // A JPEG is analysed at review with the same pixel cap as camera photos, so a larger one is refused now.
+  // HEIC/HEIF is not analysed at review, so this cap does not apply to it.
+  if (input.format === "jpeg" && input.dimensions && input.dimensions.width * input.dimensions.height > MAX_PHOTO_PIXELS) {
+    const { width, height } = input.dimensions;
+    reject(`resolution_too_high:${width}x${height}`, `The photo is ${width}×${height} pixels; the limit is ${MAX_PHOTO_PIXELS / 1_000_000} megapixels.`);
   }
 
   // 2. Mandatory EXIF tags.
