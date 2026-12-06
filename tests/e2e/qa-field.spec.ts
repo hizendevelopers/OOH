@@ -3,6 +3,7 @@ import { loginAdmin } from "./admin-login";
 import { dueDate, faces, headers, importSites, qaOnly, shot, signInWorker, workerId } from "./qa-helpers";
 import { baghdadExifText, jpegWithExif } from "../helpers/exif-jpeg";
 import { heicWithExif } from "../helpers/heic-exif";
+import { openFakeCamera } from "../helpers/camera";
 
 // IBVS-009 browser QA, field and review side (desktop Chromium with a fake camera and emulated geolocation):
 // worker sign-in and task list, camera capture at the site and far from it, gallery originals (JPEG with EXIF GPS,
@@ -46,8 +47,7 @@ async function openVisit(page: Page, code: string) {
   await expect(page.getByRole("heading", { name: code, exact: true })).toBeVisible();
 }
 async function openCamera(page: Page) {
-  await page.getByRole("button", { name: "Open camera", exact: true }).click();
-  await expect.poll(() => page.locator("video").evaluate((v) => (v as HTMLVideoElement).readyState)).toBeGreaterThanOrEqual(2);
+  await openFakeCamera(page);
 }
 async function captureAt(page: Page, context: BrowserContext, at: { lat: number; lon: number }, expectedSaved: number) {
   // A fresh reading for every photo (the policy refuses readings older than 30 s).
