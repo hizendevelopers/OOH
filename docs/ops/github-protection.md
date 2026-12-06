@@ -120,7 +120,9 @@ Run from the repository root on a checkout that contains these files.
   service-container images, so refresh this digest by hand when the tag is rebuilt.
 - `persist-credentials: false` on checkout (no step uses git credentials).
 - Concurrency: PR runs cancel superseded runs of the same PR; push runs are grouped per
-  commit SHA and never cancelled.
+  ref and commit SHA with `cancel-in-progress` off, so a newer push does not cancel them.
+  GitHub still cancels a pending run when another run queues in the same group, which
+  only happens if the same commit is pushed to the same ref again while queued.
 - Timeouts: `spatial-contract` 15 min, `validate` 30 min (recent runs: about 1 and 7-8 min).
 - Node 24, `npm ci`, all `npm run` commands, the service definition and the artifact upload
   are unchanged.

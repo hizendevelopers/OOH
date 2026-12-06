@@ -3,10 +3,13 @@ on: [push, pull_request]
 # Least privilege for the automatic GITHUB_TOKEN. No job pushes, comments or deploys.
 permissions:
   contents: read
-# Pull request runs: a newer push to the same PR cancels the older run.
-# Push runs: one group per commit SHA, so a push run is never cancelled or skipped.
+# Pull request runs: one group per PR ref; a newer push to the same PR cancels the older run.
+# Push runs: one group per branch/tag ref and commit SHA, with cancel-in-progress off, so a
+# newer push does not cancel a running push run. GitHub still cancels a run that is pending
+# in a group when another run queues in that same group, which here only happens if the same
+# commit is pushed to the same ref again while an earlier run for it is still queued.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # The job ids "spatial-contract" and "validate" are the required status check names in
 # branch protection / rulesets. Do not rename them and do not give them a `name:`.
