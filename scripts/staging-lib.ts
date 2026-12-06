@@ -30,15 +30,20 @@ const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 // ---------------------------------------------------------------------------------------------
 const NOT_AFTER = String.raw`(?<![\w.@$-])`;
 // Every hardcoded reference to the production role or schema becomes the staging one.
+// Unquoted identifiers fold to lower case in PostgreSQL, so IBVS. and Ibvs_App are the same objects: matching is
+// case-insensitive. The text is rewritten wherever it occurs, including inside dollar-quoted bodies and string
+// literals (the migrations have no unrelated text that looks like these names).
 export function rewriteForStaging(sql: string): string {
   return sql
-    .replace(/\bibvs_app\b/g, STAGING_ROLE)
+    .replace(/\bibvs_app\b/gi, STAGING_ROLE)
     .replace(new RegExp(`${NOT_AFTER}"ibvs"(?!\\w)`, "g"), `"${STAGING_SCHEMA}"`)
-    .replace(new RegExp(`${NOT_AFTER}ibvs(?![\\w"])`, "g"), STAGING_SCHEMA);
+    .replace(new RegExp(`${NOT_AFTER}ibvs(?![\\w"-])`, "gi"), STAGING_SCHEMA);
 }
 // Defence in depth: after rewriting, no standalone production name may remain.
 export function productionReferences(sql: string): string[] {
-  const found = sql.match(new RegExp(`(${NOT_AFTER}"?ibvs"?(?![\\w"])|\\bibvs_app\\b)`, "g")) ?? [];
+  // Standalone names (any case, quoted or not), the production role, and database-qualified forms such as
+  // public.ibvs.t or "db"."ibvs"."t", which cannot be rewritten safely and therefore stop the run.
+  const found = sql.match(new RegExp(`(${NOT_AFTER}"?ibvs"?(?![\\w"-])|\\bibvs_app\\b|[\\w"]\\."?ibvs"?\\.(?=["\\w]))`, "gi")) ?? [];
   return found;
 }
 export function assertNoProductionReference(name: string, sql: string) {
@@ -332,13 +337,68 @@ export async function inspectProductionAccess(conn: Conn, subject: string, c: Ch
     `SELECT count(*)::int n, (array_agg(p.proname ORDER BY p.proname))[1:8] names FROM pg_proc p WHERE p.pronamespace=${NS} AND has_function_privilege($1::name, p.oid, 'EXECUTE')`,
     [subject],
   );
-  c.zero(group, "no EXECUTE on any ibvs function", fns.n, fns.names, inv.fns);
+  if (usage.n === 0 && create.n === 0 && fns.n > 0)
+    c.add(group, "ibvs functions executable through the default PUBLIC EXECUTE", "info", `${fns.n}: ${fns.names.join(", ")}; unreachable without USAGE on schema ibvs, which this role lacks`);
+  else c.zero(group, "no EXECUTE on any ibvs function", fns.n, fns.names, inv.fns);
   const types = await agg(
     conn,
     `SELECT count(*)::int n, (array_agg(t.typname ORDER BY t.typname))[1:8] names FROM pg_type t WHERE t.typnamespace=${NS} AND t.typrelid=0 AND t.typelem=0 AND has_type_privilege($1::name, t.oid, 'USAGE')`,
     [subject],
   );
   c.add(group, "ibvs standalone types with USAGE", "info", `${types.n} (types are PUBLIC-usable by default but unreachable without schema USAGE)`);
+}
+
+// Sweeps the whole database for ways the role could reach ibvs data indirectly: relations outside ibvs_staging it can
+// read or write, views (directly or through other views) built on ibvs relations, and SECURITY DEFINER functions it
+// can execute. Extension-owned objects and system schemas are excluded.
+export async function inspectDatabaseSweep(conn: Conn, subject: string, c: Checks, group: string) {
+  const outside = `c.relnamespace<>(SELECT oid FROM pg_namespace WHERE nspname='${STAGING_SCHEMA}') AND c.relnamespace<>${NS}
+    AND c.relnamespace NOT IN (SELECT oid FROM pg_namespace WHERE nspname IN ('pg_catalog','information_schema') OR nspname LIKE 'pg\\_toast%' OR nspname LIKE 'pg\\_temp%')
+    AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid='pg_class'::regclass AND e.objid=c.oid AND e.deptype='e')`;
+  const exposing = await agg(
+    conn,
+    `WITH RECURSIVE deps(oid) AS (
+       SELECT c.oid FROM pg_class c WHERE c.relnamespace=${NS} AND c.relkind IN ('r','p','v','m','f')
+       UNION
+       SELECT r.ev_class FROM pg_depend d JOIN pg_rewrite r ON r.oid=d.objid JOIN deps ON d.refobjid=deps.oid
+        WHERE d.classid='pg_rewrite'::regclass AND d.refclassid='pg_class'::regclass AND r.ev_class<>d.refobjid)
+     SELECT count(*)::int n, (array_agg(n.nspname||'.'||c.relname||' (owner '||pg_get_userbyid(c.relowner)||')' ORDER BY c.relname))[1:8] names
+       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN deps ON deps.oid=c.oid
+      WHERE ${outside} AND c.relkind IN ('v','m') AND has_table_privilege($1::name, c.oid, 'SELECT')
+        AND NOT COALESCE((SELECT bool_or(o='security_invoker=true') FROM unnest(c.reloptions) o), false)`,
+    [subject],
+  );
+  c.zero(group, "no view outside ibvs/ibvs_staging that exposes ibvs data (direct or through other views) is readable", exposing.n, exposing.names);
+  const relations = await agg(
+    conn,
+    `SELECT count(*)::int n, (array_agg(n.nspname||'.'||c.relname ORDER BY c.relname))[1:8] names FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE ${outside} AND c.relkind IN ('r','p','v','m','f') AND has_table_privilege($1::name, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')`,
+    [subject],
+  );
+  c.add(group, "other relations in the database the role can read or write", "info", relations.n ? `${relations.n}: ${relations.names.join(", ")} (none derive from ibvs, see the check above)` : "none");
+  const seqs = await agg(
+    conn,
+    `SELECT count(*)::int n, (array_agg(n.nspname||'.'||c.relname ORDER BY c.relname))[1:8] names FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE ${outside} AND c.relkind='S' AND CASE WHEN c.relkind='S' THEN has_sequence_privilege($1::name, c.oid, 'USAGE,SELECT,UPDATE') END`,
+    [subject],
+  );
+  c.add(group, "sequences outside ibvs_staging the role can use", "info", seqs.n ? `${seqs.n}: ${seqs.names.join(", ")}` : "none");
+  const definers = (
+    await conn.query(
+      `SELECT n.nspname||'.'||p.proname AS fn, pg_get_userbyid(p.proowner) AS owner,
+              (CASE WHEN p.prokind IN ('f','p') THEN pg_get_functiondef(p.oid) ELSE '' END ~* 'ibvs') AS mentions,
+              has_schema_privilege(p.proowner, '${PRODUCTION_SCHEMA}', 'USAGE') AS owner_reaches
+         FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+        WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema','${STAGING_SCHEMA}','${PRODUCTION_SCHEMA}') AND n.nspname NOT LIKE 'pg\\_%'
+          AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid='pg_proc'::regclass AND e.objid=p.oid AND e.deptype='e')
+          AND has_function_privilege($1::name, p.oid, 'EXECUTE') ORDER BY 1`,
+      [subject],
+    )
+  ).rows;
+  const bad = definers.filter((d) => d.mentions);
+  c.zero(group, "no executable SECURITY DEFINER function whose definition refers to ibvs", bad.length, bad.map((d) => `${d.fn} (owner ${d.owner})`));
+  const others = definers.filter((d) => !d.mentions);
+  c.add(group, "other executable SECURITY DEFINER functions (review)", others.length ? "warn" : "pass", others.length ? others.slice(0, 8).map((d) => `${d.fn} owner ${d.owner}${d.owner_reaches ? " (owner can reach ibvs)" : ""}`).join("; ") : "none");
 }
 
 const tokens = (searchPath: string) => searchPath.split(",").map((t) => t.trim().replace(/^"|"$/g, ""));
@@ -365,8 +425,12 @@ export async function inspectRole(conn: Conn, subject: string, c: Checks, group:
     [r.oid, subject],
   );
   c.zero(group, "member of no other role (directly or by inheritance)", member.n, member.names);
-  const members = await agg(conn, `SELECT count(*)::int n, (array_agg(m.rolname))[1:8] names FROM pg_auth_members a JOIN pg_roles m ON m.oid=a.member WHERE a.roleid=$1::oid`, [r.oid]);
-  c.zero(group, "no role is a member of it", members.n, members.names);
+  const members = await agg(
+    conn,
+    `SELECT count(*)::int n, (array_agg(m.rolname))[1:8] names FROM pg_auth_members a JOIN pg_roles m ON m.oid=a.member WHERE a.roleid=$1::oid AND NOT (m.oid=(SELECT nspowner FROM pg_namespace WHERE nspname='${STAGING_SCHEMA}') AND COALESCE(to_jsonb(a)->>'inherit_option','false')='false' AND COALESCE(to_jsonb(a)->>'set_option','false')='false')`,
+    [r.oid],
+  );
+  c.zero(group, "no role is a member of it (the creating admin's PG16+ ADMIN OPTION row with INHERIT/SET false is ignored)", members.n, members.names);
   const owned = await agg(
     conn,
     `SELECT ((SELECT count(*) FROM pg_class WHERE relowner=$1::oid)+(SELECT count(*) FROM pg_proc WHERE proowner=$1::oid)+(SELECT count(*) FROM pg_namespace WHERE nspowner=$1::oid))::int n`,
@@ -510,6 +574,7 @@ export async function roleSideChecks(conn: Conn, options: { emulated?: boolean }
   c.ok("identity", "effective search_path of this session contains no ibvs", !tokens(id.sp).includes(PRODUCTION_SCHEMA), `search_path=${id.sp}`);
   await inspectRole(conn, id.cu, c, "role attributes and settings");
   await inspectProductionAccess(conn, id.cu, c, "production schema ibvs (own session)");
+  await inspectDatabaseSweep(conn, id.cu, c, "database-wide sweep (indirect paths to ibvs)");
   await inspectStagingAccess(conn, id.cu, c, "staging schema ibvs_staging");
   await inspectResidual(conn, id.cu, c, "residual access (explained in docs)");
   return c;
@@ -524,6 +589,7 @@ export async function adminSideChecks(conn: Conn): Promise<Checks> {
   c.add("identity", "administrative role", "info", `${id.cu} on database ${id.db}`);
   await inspectRole(conn, STAGING_ROLE, c, "role attributes and settings");
   await inspectProductionAccess(conn, STAGING_ROLE, c, `production schema ibvs (evaluated for ${STAGING_ROLE})`);
+  await inspectDatabaseSweep(conn, STAGING_ROLE, c, "database-wide sweep (indirect paths to ibvs)");
   await inspectStagingAccess(conn, STAGING_ROLE, c, "staging schema ibvs_staging");
   const group = "API roles, PUBLIC and Data API exposure";
   const pubAcl = await agg(

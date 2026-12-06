@@ -8,13 +8,15 @@
 --   * creates the login role ibvs_staging_app (restricted, connection limit 3, role-level timeouts,
 --     search_path = ibvs_staging, extensions, public) with NO password: the password is set separately
 --     (psql: \password ibvs_staging_app ; or scripts/staging-setup.ps1, which generates one);
---   * grants that role USAGE on ibvs_staging (and on extensions for PostGIS), nothing else;
+--   * grants that role USAGE on ibvs_staging, plus USAGE on the shared "extensions" schema for PostGIS (an additive
+--     grant to the NEW role only; production already grants ibvs_app the same), nothing else;
 --   * keeps the Supabase API roles (anon, authenticated, service_role) and PUBLIC out of ibvs_staging;
 --   * sets default privileges for objects the admin role creates LATER in ibvs_staging only;
 --   * proves, without changing anything, that the new role has no access to schema ibvs.
 --
 -- What it NEVER does: it does not GRANT, REVOKE, ALTER or CREATE anything on schema ibvs, on ibvs_app,
--- or on any production role, and it never alters shared objects (public, extensions, pg_catalog).
+-- or on any production role, and it never alters existing shared objects (public, extensions, pg_catalog);
+-- the only shared-object change is the additive USAGE grant on "extensions" to the new role, described above.
 -- Table-level grants for ibvs_staging_app are applied by staging-migrate after the tables exist
 -- (derived from db/supabase.sql so they mirror what ibvs_app gets in production).
 -- Nothing in this file contains a password or a connection string.
@@ -50,7 +52,12 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = 'ibvs_staging_app') THEN
     RAISE EXCEPTION 'ibvs_staging_app is a member of another role; remove that membership and re-run';
   END IF;
-  IF EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid WHERE r.rolname = 'ibvs_staging_app') THEN
+  -- PostgreSQL 16+ gives the creating role an ADMIN OPTION membership (INHERIT and SET false); that row is expected.
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles mm ON mm.oid = m.member
+    WHERE r.rolname = 'ibvs_staging_app'
+      AND NOT (mm.rolname = admin_role AND COALESCE(to_jsonb(m)->>'inherit_option', 'false') = 'false' AND COALESCE(to_jsonb(m)->>'set_option', 'false') = 'false')
+  ) THEN
     RAISE EXCEPTION 'Another role is a member of ibvs_staging_app; remove that membership and re-run';
   END IF;
 
@@ -116,11 +123,10 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'ibvs_staging_app has a privilege on an ibvs table, view or sequence; stopping and rolling back';
   END IF;
-  IF EXISTS (
-    SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'ibvs' AND has_function_privilege('ibvs_staging_app', p.oid, 'EXECUTE')
-  ) THEN
-    RAISE EXCEPTION 'ibvs_staging_app can execute an ibvs function (through PUBLIC or a grant); stopping and rolling back';
+  -- Functions carry a default PUBLIC EXECUTE in some builds (for example when supabase.sql ran before later migrations).
+  -- That is unreachable without USAGE on the schema, which was just proven absent, so it is reported, not fatal.
+  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'ibvs' AND has_function_privilege('ibvs_staging_app', p.oid, 'EXECUTE')) THEN
+    RAISE NOTICE 'Some ibvs functions keep the default PUBLIC EXECUTE; unreachable without schema USAGE, which ibvs_staging_app does not have.';
   END IF;
   RAISE NOTICE 'ibvs_staging provisioned; ibvs_staging_app has no privilege on schema ibvs. Set its password next.';
 END
