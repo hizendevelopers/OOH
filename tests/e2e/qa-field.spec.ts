@@ -198,19 +198,21 @@ test("a gallery photo without GPS EXIF is warned about on the phone and rejected
   await shot(worker, testInfo, "worker-gallery-no-gps-rejected");
 });
 
-// QA-BUG-01 (found by this suite): the gallery advisory (no location / no date / too small) is shown only while the
-// photo's own slot is selected, and saving a FRONT photo moves the selection to Wide at once
-// (apps/web/src/field/capture.tsx save(): setKind("wide"); the notice renders only when galleryNotice.kind === kind).
-// A worker therefore never sees the advisory for a front gallery photo. Expected to fail until fixed.
-test("gallery advisory is visible after picking a FRONT photo without GPS (known bug, expected to fail)", async ({}, testInfo) => {
-  test.fail(true, "QA-BUG-01: the front-slot gallery advisory disappears because the slot switches to Wide on save");
+// QA-BUG-01 (found by this suite, fixed): saving a FRONT photo moves the selection to Wide at once
+// (apps/web/src/field/capture.tsx save(): setKind("wide")). The gallery advisory used to render only while the photo's
+// own slot was selected, so it never appeared for a front gallery photo. It now stays up after the slot changes and
+// names the photo it is about.
+test("gallery advisory is visible after picking a FRONT photo without GPS (QA-BUG-01)", async ({}, testInfo) => {
   test.setTimeout(90000);
   await worker.goto("/field");
   await openVisit(worker, ADV.code);
   await pickFromGallery(worker, { name: "IMG_4001.jpg", mimeType: "image/jpeg", buffer: await jpeg(null, null) });
   await expect(worker.getByText("Photo saved", { exact: true })).toHaveCount(1);
   await shot(worker, testInfo, "worker-front-gallery-advisory-missing");
-  await expect(worker.getByText("This photo has no location.", { exact: false }).first()).toBeVisible({ timeout: 5000 });
+  const advisory = worker.getByRole("status").filter({ hasText: "This photo has no location." });
+  await expect(advisory).toBeVisible({ timeout: 5000 });
+  // Shown while Wide is selected, so it says which photo it is about.
+  await expect(advisory).toContainText("Gallery photo check: Front photograph");
 });
 
 test("HEIC gallery original (synthetic 128x96 HEVC with EXIF GPS): server outcome matches the 320 px rule", async ({}, testInfo) => {

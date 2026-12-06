@@ -138,6 +138,7 @@ export const fieldStrings = {
     galleryWarnTooSmall:
       `This photo is smaller than ${MIN_PHOTO_SHORT_EDGE} pixels on its shorter side and will be rejected. Choose the original photo, not a screenshot or a resized copy.`,
     galleryWarnOk: "Original photo selected. Location and date are checked by the server after upload.",
+    galleryNoticeFor: "Gallery photo check",
     connection_interrupted:
       "Sending was interrupted. It carries on by itself — keep this page open.",
     safe: "Do not take photos while driving.",
@@ -289,6 +290,7 @@ export const fieldStrings = {
     galleryWarnTooSmall:
       `الضلع الأقصر لهذه الصورة أقل من ${MIN_PHOTO_SHORT_EDGE} بكسل وسيتم رفضها. اختر الصورة الأصلية، لا لقطة شاشة أو نسخة مصغّرة.`,
     galleryWarnOk: "تم اختيار الصورة الأصلية. يتحقق الخادم من الموقع والتاريخ بعد الرفع.",
+    galleryNoticeFor: "فحص صورة المعرض",
     connection_interrupted:
       "توقّف الإرسال مؤقتاً. سيُستأنف تلقائياً — أبقِ هذه الصفحة مفتوحة.",
     safe: "لا تلتقط الصور أثناء القيادة.",
