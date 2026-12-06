@@ -11,9 +11,26 @@ const password = process.env.IBVS_DEMO_PASSWORD;
 test.skip(!password, "Isolated demo credentials are required");
 test.use({ actionTimeout: 30000 });
 
+// Playwright's WebKit build on Windows has no navigator.mediaDevices, MediaStream or captureStream at all (verified:
+// typeof is "undefined" on a secure localhost origin), so it can never deliver a camera frame. The refusal paths
+// still run there against a stand-in mediaDevices; the two steps that need a real stream are marked fixme for that
+// engine only. The same retry rules are unit-tested in tests/open-stream.test.ts. Real iOS Safari is not covered.
+const noMediaEngine = (browserName: string) => browserName === "webkit" && process.platform === "win32";
+const NO_MEDIA_REASON =
+  "Playwright WebKit on Windows has no navigator.mediaDevices/MediaStream, so no camera frame can be produced; retry rules are covered by tests/open-stream.test.ts";
+
 async function failFirstStarts(page: Page, failures: number, name: string) {
   await page.addInitScript(
     ({ failures, name }) => {
+      if (!navigator.mediaDevices)
+        Object.defineProperty(navigator, "mediaDevices", {
+          configurable: true,
+          value: {
+            getUserMedia: async () => {
+              throw new DOMException("No camera", "NotFoundError");
+            },
+          },
+        });
       const md = navigator.mediaDevices;
       const original = md.getUserMedia.bind(md);
       const w = window as unknown as { __gumCalls: number };
@@ -57,7 +74,8 @@ async function startVisit(page: Page) {
   await expect(page.getByRole("heading", { name: "DEMO-BGD-001", exact: true })).toBeVisible();
 }
 
-test("a transient device refusal (NotReadableError) is retried and the camera still opens", async ({ browser }) => {
+test("a transient device refusal (NotReadableError) is retried and the camera still opens", async ({ browser, browserName }) => {
+  test.fixme(noMediaEngine(browserName), NO_MEDIA_REASON);
   test.setTimeout(120000);
   const context = await browser.newContext({ permissions: ["camera"], viewport: { width: 390, height: 844 } });
   const page = await context.newPage();
@@ -82,7 +100,7 @@ test("a refused permission is not retried and is reported", async ({ browser }) 
   await context.close();
 });
 
-test("a device that keeps refusing is reported after a bounded number of tries and can be opened again", async ({ browser }) => {
+test("a device that keeps refusing is reported after a bounded number of tries and can be opened again", async ({ browser, browserName }) => {
   test.setTimeout(120000);
   const context = await browser.newContext({ permissions: ["camera"], viewport: { width: 390, height: 844 } });
   const page = await context.newPage();
@@ -91,6 +109,10 @@ test("a device that keeps refusing is reported after a bounded number of tries a
   await page.getByRole("button", { name: "Open camera", exact: true }).click();
   await expect(page.getByText("Camera unavailable", { exact: false })).toBeVisible();
   expect(await calls(page)).toBe(3);
-  await openFakeCamera(page);
+  if (noMediaEngine(browserName)) {
+    test.info().annotations.push({ type: "fixme", description: "re-open step skipped: " + NO_MEDIA_REASON });
+  } else {
+    await openFakeCamera(page);
+  }
   await context.close();
 });
