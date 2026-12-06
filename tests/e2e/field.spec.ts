@@ -1,4 +1,5 @@
 import { ORIGIN } from "./base-url";
+import { openFakeCamera } from "../helpers/camera";
 import { test, expect, type Page } from "@playwright/test";
 const password = process.env.IBVS_DEMO_PASSWORD;
 test.skip(!password, "Isolated demo credentials are required");
@@ -48,14 +49,7 @@ async function field(page: Page, code: string) {
   ).toBeVisible();
 }
 async function camera(page: Page) {
-  await page
-    .getByRole("button", { name: "Open camera", exact: true })
-    .click();
-  await expect
-    .poll(async () =>
-      page.locator("video").evaluate((v) => (v as HTMLVideoElement).readyState),
-    )
-    .toBeGreaterThanOrEqual(2);
+  await openFakeCamera(page);
 }
 test("offline camera evidence survives reload and interrupted upload; server receipt is idempotent", async ({
   page,

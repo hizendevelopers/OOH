@@ -110,7 +110,12 @@ export async function loginAdmin(page: Page, email: string = defaultAdmin) {
   await mkdir(path.dirname(secretFileFor(email)), { recursive: true });
   await writeFile(secretFileFor(email), JSON.stringify({ secret }), { mode: 0o600 });
   await page.getByLabel("Authenticator code").fill(totpAt(secret, Date.now()));
+  // Read the server's answer first: a refused code or a rate-limit reply then fails here with its status, not as a
+  // 30 s "backup-codes not visible" timeout. (A window-boundary code is accepted: checked at 0.2 s, 15 s and 29.99 s.)
+  const verified = page.waitForResponse((r) => r.url().endsWith("/api/auth/two-factor/verify-totp"));
   await page.getByRole("button", { name: "Verify", exact: true }).click();
+  const verification = await verified;
+  expect(verification.status(), `enrollment code check answered ${verification.status()}: ${await verification.text().catch(() => "")}`).toBe(200);
   await expect(page.getByTestId("backup-codes")).toBeVisible();
   await page.getByRole("button", { name: "I have saved the codes. Sign in again", exact: true }).click();
   await page.waitForURL(/\/sign-in\?enrolled=1$/, { timeout: 30000 });

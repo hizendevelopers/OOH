@@ -1,4 +1,5 @@
 import { ORIGIN } from "./base-url";
+import { openFakeCamera } from "../helpers/camera";
 import { readFileSync } from "node:fs";
 import { loginAdmin } from "./admin-login";
 import path from "node:path";
@@ -18,16 +19,25 @@ async function login(page: Page, email: string) {
   await page.goto("/sign-in");
   await page.getByLabel("Email address").fill(email);
   await page.getByLabel("Password", { exact: true }).fill(password!);
-  const response = page.waitForResponse((r) => r.url().endsWith("/api/auth/sign-in/email"));
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  expect((await response).status()).toBe(200);
+  // The sign-in limiter (8 per minute) is real and shared by the whole suite, and the specs that run before this
+  // one sign in many times. Honour Retry-After once instead of failing; the limiter stays enabled.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = page.waitForResponse((r) => r.url().endsWith("/api/auth/sign-in/email"));
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    const result = await response;
+    if (result.status() === 429 && attempt === 0) {
+      const seconds = Math.min(60, Math.max(1, Number(result.headers()["retry-after"]) || 60));
+      await page.waitForTimeout((seconds + 1) * 1000);
+      await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+      continue;
+    }
+    expect(result.status()).toBe(200);
+    return;
+  }
 }
 
 async function camera(page: Page) {
-  await page.getByRole("button", { name: "Open camera", exact: true }).click();
-  await expect
-    .poll(async () => page.locator("video").evaluate((v) => (v as HTMLVideoElement).readyState))
-    .toBeGreaterThanOrEqual(2);
+  await openFakeCamera(page);
 }
 
 test("pending-GPS location: capture, interrupted upload, server acceptance and supervisor verification", async ({ page, browser }) => {
@@ -46,7 +56,11 @@ test("pending-GPS location: capture, interrupted upload, server acceptance and s
   const workerContext = await browser.newContext({ baseURL: origin });
   const field = await workerContext.newPage();
   await workerContext.grantPermissions(["camera", "geolocation"]);
-  await workerContext.setGeolocation({ latitude: 33.31, longitude: 44.13, accuracy: 10 });
+  const fix = { latitude: 33.31, longitude: 44.13, accuracy: 10 };
+  // Chromium stamps an emulated position with the moment it was set, and the phone refuses readings older than 30 s.
+  // A slow sign-in (the limiter wait above) or a loaded host can outlast that, so every capture re-sets the reading.
+  const freshFix = () => workerContext.setGeolocation(fix);
+  await freshFix();
   await login(field, "worker@demo.ibvs.test");
   await expect(field).toHaveURL(/\/field$/);
   await expect(field.locator('[data-offline-ready="true"]')).toBeAttached();
@@ -60,11 +74,14 @@ test("pending-GPS location: capture, interrupted upload, server acceptance and s
   // Location is pending: the visit records its own GPS reading for each photo.
   await field.getByRole("button", { name: "Record location fix", exact: true }).click();
   await camera(field);
+  await freshFix();
   await field.getByRole("button", { name: "Capture", exact: true }).click();
   await expect(field.getByText("Photo saved", { exact: true })).toHaveCount(1);
+  await freshFix();
   await field.getByRole("button", { name: "Capture", exact: true }).click();
   await expect(field.getByText("Photo saved", { exact: true })).toHaveCount(2);
   await field.getByRole("button", { name: "Add an angle photo", exact: true }).click();
+  await freshFix();
   await field.getByRole("button", { name: "Capture", exact: true }).click();
   await expect(field.getByText("Photo saved", { exact: true })).toHaveCount(3);
 
