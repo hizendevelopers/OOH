@@ -6,6 +6,8 @@ const config = [
   {
     ignores: [
       ".local/**",
+      // Temporary agent worktrees are full checkouts (with their own reports); only the repository's own tree is linted.
+      ".claude/worktrees/**",
       "**/.next/**",
       "node_modules/**",
       "playwright-report/**",
